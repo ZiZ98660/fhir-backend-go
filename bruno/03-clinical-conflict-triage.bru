@@ -49,19 +49,19 @@ body:json {
 }
 
 tests {
-  test("Surfaces legitimate clinical disagreements instead of hiding them", function () {
-    expect(res.getStatus()).to.equal(200);
+  test("Quarantines conflicting records with 409 Conflict instead of emitting a Bundle", function () {
+    expect(res.getStatus()).to.equal(409);
     const body = res.getBody();
     expect(body.hasConflicts).to.equal(true);
+    expect(body.bundle == null).to.equal(true);
+  });
 
+  test("Surfaces all three clinical_conflict fields for triage", function () {
+    const body = res.getBody();
     const conflicts = body.discrepancies.filter((d) => d.severity === "clinical_conflict");
     const fields = conflicts.map((c) => c.field);
     expect(fields).to.include("patient.gender");
     expect(fields).to.include("observation.effectiveDateTime");
     expect(fields).to.include("observation.valueQuantity");
-  });
-
-  test("Output bundle still conforms to FHIR R4 profile structure", function () {
-    expect(res.getBody().allProfileChecksPassed).to.equal(true);
   });
 }
