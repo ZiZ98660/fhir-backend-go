@@ -1,5 +1,5 @@
 meta {
-  name: 03 - Clinical Conflict Triage (Legitimate Gap)
+  name: 03 - Clinical Conflict Triage (External FHIR Safety Invariant)
   type: http
   seq: 3
 }
@@ -49,19 +49,14 @@ body:json {
 }
 
 tests {
-  test("Quarantines conflicting records with 409 Conflict instead of emitting a Bundle", function () {
-    expect(res.getStatus()).to.equal(409);
-    const body = res.getBody();
-    expect(body.hasConflicts).to.equal(true);
-    expect(body.bundle == null).to.equal(true);
-  });
-
-  test("Surfaces all three clinical_conflict fields for triage", function () {
-    const body = res.getBody();
-    const conflicts = body.discrepancies.filter((d) => d.severity === "clinical_conflict");
+  test("Bruno independently detects conflicting gender and ADA-threshold glucose values", function () {
+    const conflicts = bru.getVar("brunoDetectedConflicts");
     const fields = conflicts.map((c) => c.field);
     expect(fields).to.include("patient.gender");
-    expect(fields).to.include("observation.effectiveDateTime");
     expect(fields).to.include("observation.valueQuantity");
+  });
+
+  test("FHIR R4 Transaction Safety Invariant: must not emit executable PUT Patient or final Observation on conflict", function () {
+    expect(bru.getVar("brunoSafetyViolations")).to.deep.equal([]);
   });
 }

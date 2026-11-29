@@ -49,19 +49,21 @@ body:json {
 }
 
 tests {
-  test("HTTP 200 OK with zero conflicts after umol/L <-> mg/dL reconciliation", function () {
+  test("Bruno detects zero conflicts across umol/L <-> mg/dL (no over-flagging)", function () {
     expect(res.getStatus()).to.equal(200);
-    const body = res.getBody();
-    expect(body.hasConflicts).to.equal(false);
-    expect(body.allProfileChecksPassed).to.equal(true);
+    expect(bru.getVar("brunoDetectedConflicts")).to.deep.equal([]);
+    expect(bru.getVar("brunoSafetyViolations")).to.deep.equal([]);
   });
 
-  test("Observation maps CREAT_SER + finalized to LOINC 2160-0 + status final", function () {
+  test("Output passes Bruno's independent FHIR R4 & US Core Lab validator", function () {
+    expect(bru.getVar("brunoProfileFailures")).to.deep.equal([]);
+  });
+
+  test("Maps CREAT_SER + finalized to LOINC 2160-0 and status final", function () {
     const obs = res.getBody().bundle.entry[1].resource;
     expect(obs.status).to.equal("final");
     const loinc = obs.code.coding.find((c) => c.system === "http://loinc.org");
     expect(loinc.code).to.equal("2160-0");
-    expect(obs.valueQuantity.system).to.equal("http://unitsofmeasure.org");
     expect(obs.valueQuantity.code).to.equal("umol/L");
   });
 }

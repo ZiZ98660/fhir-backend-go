@@ -12,25 +12,146 @@ script:pre-request {
     throw new Error("Missing apiToken in Bruno 'local' environment. Copy API_TOKEN from .env into Environments -> local -> apiToken.");
   }
   bru.setVar("auditRunAt", new Date().toISOString());
+
+  // Independent Bruno-side clinical input analyzer (does not rely on server flags)
+  let rawBody = req.getBody();
+  if (typeof rawBody === "string") {
+    rawBody = JSON.parse(rawBody);
+  }
+
+  const a = (rawBody && rawBody.emrA) || {};
+  const b = (rawBody && rawBody.emrB) || {};
+
+  const normGender = (g) => {
+    const v = String(g || "").trim().toLowerCase();
+    if (v === "f" || v === "female") return "female";
+    if (v === "m" || v === "male") return "male";
+    if (v === "o" || v === "other") return "other";
+    return "unknown";
+  };
+
+  const normDOB = (iso, dmy) => {
+    const dmyMatch = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(String(dmy || "").trim());
+    const bIso = dmyMatch ? `${dmyMatch[3]}-${dmyMatch[2]}-${dmyMatch[1]}` : "";
+    return { aIso: String(iso || "").trim(), bIso };
+  };
+
+  const toCanonicalValue = (code, val, unit) => {
+    const n = Number(val);
+    const u = String(unit || "").trim().toLowerCase();
+    if (code === "GLUC_FAST" || code === "1558-6") {
+      if (u === "mmol/l") return { value: n, unit: "mmol/L", tol: 0.05 };
+      if (u === "mg/dl") return { value: n / 18.0182, unit: "mmol/L", tol: 0.05 };
+    }
+    if (code === "CREAT_SER" || code === "2160-0") {
+      if (u === "umol/l" || u === "µmol/l") return { value: n, unit: "umol/L", tol: 2.0 };
+      if (u === "mg/dl") return { value: n * 88.4, unit: "umol/L", tol: 2.0 };
+    }
+    return { value: n, unit, tol: 0.01 };
+  };
+
+  const missingId = !String(a.mrn || "").trim() || (!String(b.national_id || "").trim() && !String(b.clinic_mrn || "").trim());
+  const conflicts = [];
+
+  if (!missingId) {
+    const gA = normGender(a.sex);
+    const gB = normGender(b.gender);
+    if (gA !== gB) {
+      conflicts.push({ field: "patient.gender", reason: `EMR-A (${a.sex}) vs EMR-B (${b.gender})` });
+    }
+
+    const dobs = normDOB(a.dob, b.birth_date_dmy);
+    if (dobs.aIso !== dobs.bIso) {
+      conflicts.push({ field: "patient.birthDate", reason: `EMR-A (${dobs.aIso}) vs EMR-B (${dobs.bIso})` });
+    }
+
+    const vA = toCanonicalValue(a.local_test_code, a.result_value, a.unit_text);
+    const vB = toCanonicalValue(b.lab_code, b.numeric_value, b.units);
+    if (vA.unit !== vB.unit || Math.abs(vA.value - vB.value) > vA.tol) {
+      let extra = "";
+      if (vA.unit === "mmol/L" && vB.unit === "mmol/L" && ((vA.value < 5.6 && vB.value >= 7.0) || (vB.value < 5.6 && vA.value >= 7.0))) {
+        extra = " (crosses ADA 7.0 mmol/L diabetes threshold)";
+      }
+      conflicts.push({
+        field: "observation.valueQuantity",
+        reason: `${vA.value.toFixed(2)} ${vA.unit} vs ${vB.value.toFixed(2)} ${vB.unit}${extra}`
+      });
+    }
+  }
+
+  bru.setVar("brunoExpectedInputError", missingId);
+  bru.setVar("brunoDetectedConflicts", conflicts);
+  bru.setVar("brunoInputMRN", String(a.mrn || ""));
 }
 
 script:post-response {
-  const body = res.getBody();
-  const name = req.getName();
-  console.log(`[AUDIT] ${name} -> HTTP ${res.getStatus()} at ${bru.getVar("auditRunAt")}`);
+  const body = res.getBody() || {};
+  const conflicts = bru.getVar("brunoDetectedConflicts") || [];
+  const profileFailures = [];
+  const safetyViolations = [];
 
-  if (body && body.resourceType === "OperationOutcome") {
-    const issue = (body.issue && body.issue[0]) || {};
-    console.log(`[TRIAGE: REJECTED] code=${issue.code} | diagnostics=${issue.diagnostics}`);
-    return;
-  }
+  const uuidV5Re = /^urn:uuid:[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+  const loincRe = /^\d+-\d+$/;
+  const isoDateRe = /^\d{4}-\d{2}-\d{2}$/;
+  const instantRe = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$/;
+  const r4ObsStatuses = ["registered", "preliminary", "final", "amended", "corrected", "cancelled", "entered-in-error", "unknown"];
+  const r4Genders = ["male", "female", "other", "unknown"];
 
-  if (body && Array.isArray(body.discrepancies)) {
-    console.log(`[TRIAGE] hasConflicts=${body.hasConflicts} | allProfileChecksPassed=${body.allProfileChecksPassed}`);
-    for (const d of body.discrepancies) {
-      if (d.severity === "clinical_conflict") {
-        console.log(`  [CLINICAL_CONFLICT] ${d.field}: EMR-A="${d.emrAValue}" vs EMR-B="${d.emrBValue}" -> ${d.resolution}`);
+  if (body.bundle) {
+    const b = body.bundle;
+    if (b.resourceType !== "Bundle" || b.type !== "transaction") {
+      profileFailures.push(`Bundle must be type='transaction' (got ${b.resourceType}/${b.type})`);
+    }
+    const entries = Array.isArray(b.entry) ? b.entry : [];
+    for (const e of entries) {
+      if (!uuidV5Re.test(e.fullUrl || "")) {
+        profileFailures.push(`Entry fullUrl is not an RFC 4122 UUIDv5: ${e.fullUrl}`);
+      }
+    }
+
+    const patientEntry = entries.find((e) => e.resource && e.resource.resourceType === "Patient");
+    const obsEntry = entries.find((e) => e.resource && e.resource.resourceType === "Observation");
+
+    if (!patientEntry) {
+      profileFailures.push("Missing Patient entry in Bundle");
+    } else {
+      const p = patientEntry.resource;
+      if (!r4Genders.includes(p.gender)) profileFailures.push(`Invalid Patient.gender: ${p.gender}`);
+      if (!isoDateRe.test(p.birthDate || "")) profileFailures.push(`Invalid Patient.birthDate: ${p.birthDate}`);
+      const expectedMRN = bru.getVar("brunoInputMRN");
+      const hasExactMRN = (p.identifier || []).some((id) => id.system && id.value === expectedMRN);
+      if (!hasExactMRN) profileFailures.push(`Leading-zero MRN '${expectedMRN}' was lost or altered`);
+
+      if (conflicts.some((c) => c.field.startsWith("patient.")) && patientEntry.request && patientEntry.request.method === "PUT") {
+        safetyViolations.push("Executable PUT Patient emitted despite conflicting demographics (FHIR R4 Patient has no status field to downgrade)");
+      }
+    }
+
+    if (!obsEntry) {
+      profileFailures.push("Missing Observation entry in Bundle");
+    } else {
+      const o = obsEntry.resource;
+      if (!r4ObsStatuses.includes(o.status)) profileFailures.push(`Invalid Observation.status: ${o.status}`);
+      const hasLab = (o.category || []).some((cat) => (cat.coding || []).some((c) => c.system === "http://terminology.hl7.org/CodeSystem/observation-category" && c.code === "laboratory"));
+      if (!hasLab) profileFailures.push("Missing US Core laboratory category");
+      const hasLOINC = (o.code && o.code.coding || []).some((c) => c.system === "http://loinc.org" && loincRe.test(c.code || ""));
+      if (!hasLOINC) profileFailures.push("Missing valid http://loinc.org coding");
+      if (!instantRe.test(o.effectiveDateTime || "")) profileFailures.push(`Invalid Observation.effectiveDateTime: ${o.effectiveDateTime}`);
+      if (!o.valueQuantity || o.valueQuantity.system !== "http://unitsofmeasure.org" || !o.valueQuantity.code) {
+        profileFailures.push("Observation.valueQuantity must use UCUM (http://unitsofmeasure.org)");
+      }
+
+      if (conflicts.some((c) => c.field.startsWith("observation.")) && obsEntry.request && obsEntry.request.method === "PUT" && o.status === "final") {
+        safetyViolations.push("Executable PUT Observation with status='final' emitted despite clinical value conflict");
       }
     }
   }
+
+  bru.setVar("brunoProfileFailures", profileFailures);
+  bru.setVar("brunoSafetyViolations", safetyViolations);
+
+  console.log(`[BRUNO AUDIT] ${req.getName()} -> HTTP ${res.getStatus()} | inputConflicts=${conflicts.length} | profileFailures=${profileFailures.length} | safetyViolations=${safetyViolations.length}`);
+  for (const c of conflicts) console.log(`  [INPUT CONFLICT] ${c.field}: ${c.reason}`);
+  for (const f of profileFailures) console.log(`  [PROFILE FAIL] ${f}`);
+  for (const v of safetyViolations) console.log(`  [SAFETY VIOLATION] ${v}`);
 }

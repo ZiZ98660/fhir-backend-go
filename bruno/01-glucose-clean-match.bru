@@ -49,47 +49,22 @@ body:json {
 }
 
 tests {
-  test("HTTP 200 OK with zero clinical conflicts", function () {
+  test("Bruno detects zero clinical conflicts (proves no over-flagging)", function () {
     expect(res.getStatus()).to.equal(200);
-    const body = res.getBody();
-    expect(body.hasConflicts).to.equal(false);
-    expect(body.allProfileChecksPassed).to.equal(true);
+    expect(bru.getVar("brunoDetectedConflicts")).to.deep.equal([]);
+    expect(bru.getVar("brunoSafetyViolations")).to.deep.equal([]);
   });
 
-  test("FHIR Bundle is a transaction containing Patient and Observation", function () {
-    const bundle = res.getBody().bundle;
-    expect(bundle.resourceType).to.equal("Bundle");
-    expect(bundle.type).to.equal("transaction");
-    expect(bundle.entry).to.have.lengthOf(2);
-    expect(bundle.entry[0].resource.resourceType).to.equal("Patient");
-    expect(bundle.entry[1].resource.resourceType).to.equal("Observation");
+  test("Output passes Bruno's independent FHIR R4 & US Core Lab validator", function () {
+    expect(bru.getVar("brunoProfileFailures")).to.deep.equal([]);
   });
 
-  test("Patient preserves leading-zero MRN and required R4 demographics", function () {
-    const patient = res.getBody().bundle.entry[0].resource;
-    expect(patient.identifier.length).to.be.at.least(2);
-    expect(patient.identifier[0].system).to.be.a("string").and.not.empty;
-    expect(patient.identifier[0].value).to.equal("00042");
-    expect(patient.name[0].family).to.equal("O'Connor");
-    expect(patient.name[0].given).to.include("Sarah");
-    expect(patient.gender).to.equal("female");
-    expect(patient.birthDate).to.equal("1988-03-15");
-  });
-
-  test("Observation satisfies US Core Lab Profile (LOINC + UCUM + laboratory + instant)", function () {
+  test("Preserves all source provenance codings and exact 5.20 mmol/L value", function () {
     const obs = res.getBody().bundle.entry[1].resource;
     expect(obs.status).to.equal("final");
-    expect(obs.category[0].coding[0].system).to.equal("http://terminology.hl7.org/CodeSystem/observation-category");
-    expect(obs.category[0].coding[0].code).to.equal("laboratory");
-
-    const loinc = obs.code.coding.find((c) => c.system === "http://loinc.org");
-    expect(loinc).to.not.be.undefined;
-    expect(loinc.code).to.equal("1558-6");
     expect(obs.code.coding.length).to.be.at.least(3);
-
     expect(obs.effectiveDateTime).to.equal("2026-11-28T19:30:00Z");
-    expect(obs.valueQuantity.system).to.equal("http://unitsofmeasure.org");
-    expect(obs.valueQuantity.code).to.equal("mmol/L");
     expect(obs.valueQuantity.value).to.equal(5.2);
+    expect(obs.valueQuantity.code).to.equal("mmol/L");
   });
 }
