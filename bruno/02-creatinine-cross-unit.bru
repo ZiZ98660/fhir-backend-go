@@ -1,0 +1,67 @@
+meta {
+  name: 02 - Creatinine Cross-Unit Match (umol/L vs mg/dL)
+  type: http
+  seq: 2
+}
+
+post {
+  url: {{baseUrl}}/api/v1/reconcile
+  body: json
+  auth: inherit
+}
+
+headers {
+  Content-Type: application/json
+}
+
+body:json {
+  {
+    "emrA": {
+      "mrn": "00042",
+      "assigning_authority": "HOSP_A_MRN",
+      "patient_name": "O'Connor, Sarah J.",
+      "dob": "1988-03-15",
+      "sex": "F",
+      "visit_timestamp": "2026-11-28 14:30:00",
+      "visit_timezone": "America/New_York",
+      "local_test_code": "CREAT_SER",
+      "local_test_name": "Serum Creatinine",
+      "result_value": "88.4",
+      "unit_text": "umol/L",
+      "result_status": "F"
+    },
+    "emrB": {
+      "national_id": "NAT-99102",
+      "clinic_mrn": "42",
+      "first_name": "Sarah",
+      "last_name": "O'Connor",
+      "birth_date_dmy": "15/03/1988",
+      "gender": "female",
+      "visit_utc": "2026-11-28T19:30:00Z",
+      "coding_system": "LOINC",
+      "lab_code": "2160-0",
+      "lab_display": "Creatinine [Mass/volume] in Serum or Plasma",
+      "numeric_value": 1.00,
+      "units": "mg/dL",
+      "workflow_state": "finalized"
+    }
+  }
+}
+
+tests {
+  test("HTTP 200 OK with zero conflicts after umol/L <-> mg/dL reconciliation", function () {
+    expect(res.getStatus()).to.equal(200);
+    const body = res.getBody();
+    expect(body.hasConflicts).to.equal(false);
+    expect(body.allProfileChecksPassed).to.equal(true);
+  });
+
+  test("Observation maps CREAT_SER + finalized to LOINC 2160-0 + status final", function () {
+    const obs = res.getBody().bundle.entry[1].resource;
+    expect(obs.status).to.equal("final");
+    const loinc = obs.code.coding.find((c) => c.system === "http://loinc.org");
+    expect(loinc.code).to.equal("2160-0");
+    expect(obs.valueQuantity.system).to.equal("http://unitsofmeasure.org");
+    expect(obs.valueQuantity.code).to.equal("umol/L");
+  });
+}

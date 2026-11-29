@@ -99,3 +99,31 @@ func TestReconcileDetectsClinicalDisagreements(t *testing.T) {
 		t.Fatalf("expected 3 clinical_conflict entries, got %d: %+v", conflictCount, res.Discrepancies)
 	}
 }
+
+func TestReconcileCreatinineAcrossUnits(t *testing.T) {
+	a := sampleEMRA()
+	a.LocalTestCode = "CREAT_SER"
+	a.LocalTestName = "Serum Creatinine"
+	a.ResultValue = "88.4"
+	a.UnitText = "umol/L"
+
+	b := sampleEMRB()
+	b.LabCode = "2160-0"
+	b.LabDisplay = "Creatinine [Mass/volume] in Serum or Plasma"
+	b.NumericValue = json.Number("1.00")
+	b.Units = "mg/dL"
+	b.WorkflowState = "finalized"
+
+	res, err := Reconcile(a, b)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if res.HasConflicts {
+		t.Fatalf("expected zero conflicts for equivalent creatinine, got: %+v", res.Discrepancies)
+	}
+	for _, c := range ValidateFHIRProfile(res.Bundle) {
+		if !c.Passed {
+			t.Errorf("FHIR profile check failed: %s (%s)", c.Rule, c.Detail)
+		}
+	}
+}

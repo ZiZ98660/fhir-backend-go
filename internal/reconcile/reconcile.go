@@ -122,8 +122,8 @@ func Reconcile(a EMRAExport, b EMRBExport) (Result, error) {
 			"Unified under LOINC "+factA.CanonicalLOINC.Code+" while preserving source codings", "reconciled")
 	}
 
-	// 7. Numeric value & unit reconciliation (e.g., glucose mmol/L <-> mg/dL).
-	canonicalVal, canonicalUnit, err := reconcileGlucoseValue(factA, factB)
+	// 7. Numeric value & unit reconciliation (glucose mmol/L <-> mg/dL, creatinine umol/L <-> mg/dL).
+	canonicalVal, canonicalUnit, err := reconcileValue(factA, factB)
 	if err != nil {
 		addDiscrepancy(
 			"observation.valueQuantity",
@@ -211,21 +211,10 @@ func Reconcile(a EMRAExport, b EMRBExport) (Result, error) {
 	}, nil
 }
 
-// reconcileGlucoseValue compares values across mmol/L and mg/dL (factor 18.0182).
-// If they agree within 0.05 mmol/L clinical tolerance, it preserves EMR-A's exact
-// mmol/L string; otherwise it returns a conflict error.
-func reconcileGlucoseValue(a, b CanonicalFact) (string, string, error) {
-	toMmol := func(val float64, unit string) (float64, error) {
-		switch unit {
-		case "mmol/L":
-			return val, nil
-		case "mg/dL":
-			return val / 18.0182, nil
-		default:
-			return 0, fmt.Errorf("cannot compare incompatible units %q", unit)
-		}
-	}
-
+// reconcileValue compares values across supported unit pairs per LOINC analyte:
+// - Glucose (1558-6): mmol/L <-> mg/dL (factor 18.0182, tolerance 0.05 mmol/L)
+// - Creatinine (2160-0): umol/L <-> mg/dL (factor 88.4, tolerance 2.0 umol/L)
+func reconcileValue(a, b CanonicalFact) (string, string, error) {
 	if a.UnitUCUM == b.UnitUCUM {
 		if math.Abs(a.NumericValue-b.NumericValue) > 0.01 {
 			return a.RawValueString, a.UnitUCUM, fmt.Errorf("values disagree (%s %s vs %s %s)", a.RawValueString, a.UnitUCUM, b.RawValueString, b.UnitUCUM)
@@ -233,18 +222,43 @@ func reconcileGlucoseValue(a, b CanonicalFact) (string, string, error) {
 		return a.RawValueString, a.UnitUCUM, nil
 	}
 
-	aMmol, errA := toMmol(a.NumericValue, a.UnitUCUM)
-	bMmol, errB := toMmol(b.NumericValue, b.UnitUCUM)
+	var factor, tolerance float64
+	var canonicalUnit string
+	switch a.CanonicalLOINC.Code {
+	case "1558-6": // Fasting glucose
+		factor, tolerance, canonicalUnit = 18.0182, 0.05, "mmol/L"
+	case "2160-0": // Serum creatinine
+		factor, tolerance, canonicalUnit = 88.4, 2.0, "umol/L"
+	default:
+		return a.RawValueString, a.UnitUCUM, fmt.Errorf("incompatible units (%s vs %s)", a.UnitUCUM, b.UnitUCUM)
+	}
+
+	toCanonical := func(val float64, unit string) (float64, error) {
+		switch unit {
+		case canonicalUnit:
+			return val, nil
+		case "mg/dL":
+			if canonicalUnit == "mmol/L" {
+				return val / factor, nil
+			}
+			return val * factor, nil
+		default:
+			return 0, fmt.Errorf("cannot compare incompatible units %q", unit)
+		}
+	}
+
+	aCanon, errA := toCanonical(a.NumericValue, a.UnitUCUM)
+	bCanon, errB := toCanonical(b.NumericValue, b.UnitUCUM)
 	if errA != nil || errB != nil {
 		return a.RawValueString, a.UnitUCUM, fmt.Errorf("incompatible units (%s vs %s)", a.UnitUCUM, b.UnitUCUM)
 	}
-	if math.Abs(aMmol-bMmol) > 0.05 {
-		return a.RawValueString, a.UnitUCUM, fmt.Errorf("values disagree after unit conversion (%.2f mmol/L vs %.2f mmol/L)", aMmol, bMmol)
+	if math.Abs(aCanon-bCanon) > tolerance {
+		return a.RawValueString, a.UnitUCUM, fmt.Errorf("values disagree after unit conversion (%.2f %s vs %.2f %s)", aCanon, canonicalUnit, bCanon, canonicalUnit)
 	}
-	if a.UnitUCUM == "mmol/L" {
-		return a.RawValueString, "mmol/L", nil
+	if a.UnitUCUM == canonicalUnit {
+		return a.RawValueString, canonicalUnit, nil
 	}
-	return b.RawValueString, "mmol/L", nil
+	return b.RawValueString, canonicalUnit, nil
 }
 
 func stableID(prefix, seed string) string {

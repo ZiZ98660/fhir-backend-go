@@ -1,0 +1,36 @@
+auth {
+  mode: bearer
+}
+
+auth:bearer {
+  token: {{apiToken}}
+}
+
+script:pre-request {
+  const token = bru.getEnvVar("apiToken");
+  if (!token || token.trim() === "") {
+    throw new Error("Missing apiToken in Bruno 'local' environment. Copy API_TOKEN from .env into Environments -> local -> apiToken.");
+  }
+  bru.setVar("auditRunAt", new Date().toISOString());
+}
+
+script:post-response {
+  const body = res.getBody();
+  const name = req.getName();
+  console.log(`[AUDIT] ${name} -> HTTP ${res.getStatus()} at ${bru.getVar("auditRunAt")}`);
+
+  if (body && body.resourceType === "OperationOutcome") {
+    const issue = (body.issue && body.issue[0]) || {};
+    console.log(`[TRIAGE: REJECTED] code=${issue.code} | diagnostics=${issue.diagnostics}`);
+    return;
+  }
+
+  if (body && Array.isArray(body.discrepancies)) {
+    console.log(`[TRIAGE] hasConflicts=${body.hasConflicts} | allProfileChecksPassed=${body.allProfileChecksPassed}`);
+    for (const d of body.discrepancies) {
+      if (d.severity === "clinical_conflict") {
+        console.log(`  [CLINICAL_CONFLICT] ${d.field}: EMR-A="${d.emrAValue}" vs EMR-B="${d.emrBValue}" -> ${d.resolution}`);
+      }
+    }
+  }
+}

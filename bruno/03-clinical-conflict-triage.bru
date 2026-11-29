@@ -1,0 +1,67 @@
+meta {
+  name: 03 - Clinical Conflict Triage (Legitimate Gap)
+  type: http
+  seq: 3
+}
+
+post {
+  url: {{baseUrl}}/api/v1/reconcile
+  body: json
+  auth: inherit
+}
+
+headers {
+  Content-Type: application/json
+}
+
+body:json {
+  {
+    "emrA": {
+      "mrn": "00042",
+      "assigning_authority": "HOSP_A_MRN",
+      "patient_name": "O'Connor, Sarah J.",
+      "dob": "1988-03-15",
+      "sex": "F",
+      "visit_timestamp": "2026-11-28 14:30:00",
+      "visit_timezone": "America/New_York",
+      "local_test_code": "GLUC_FAST",
+      "local_test_name": "Fasting Blood Glucose",
+      "result_value": "5.20",
+      "unit_text": "mmol/L",
+      "result_status": "F"
+    },
+    "emrB": {
+      "national_id": "NAT-99102",
+      "clinic_mrn": "42",
+      "first_name": "Sarah",
+      "last_name": "O'Connor",
+      "birth_date_dmy": "15/03/1988",
+      "gender": "male",
+      "visit_utc": "2026-11-28T21:00:00Z",
+      "coding_system": "LOINC",
+      "lab_code": "1558-6",
+      "lab_display": "Glucose [Mass/volume] in Serum or Plasma --fasting",
+      "numeric_value": 210.0,
+      "units": "mg/dL",
+      "workflow_state": "verified"
+    }
+  }
+}
+
+tests {
+  test("Surfaces legitimate clinical disagreements instead of hiding them", function () {
+    expect(res.getStatus()).to.equal(200);
+    const body = res.getBody();
+    expect(body.hasConflicts).to.equal(true);
+
+    const conflicts = body.discrepancies.filter((d) => d.severity === "clinical_conflict");
+    const fields = conflicts.map((c) => c.field);
+    expect(fields).to.include("patient.gender");
+    expect(fields).to.include("observation.effectiveDateTime");
+    expect(fields).to.include("observation.valueQuantity");
+  });
+
+  test("Output bundle still conforms to FHIR R4 profile structure", function () {
+    expect(res.getBody().allProfileChecksPassed).to.equal(true);
+  });
+}

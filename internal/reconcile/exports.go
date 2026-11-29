@@ -217,7 +217,7 @@ func normalizeGender(raw string) string {
 
 func normalizeStatus(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "f", "final", "verified":
+	case "f", "final", "finalized", "verified", "complete", "completed":
 		return "final"
 	case "p", "prelim", "preliminary":
 		return "preliminary"
@@ -234,6 +234,8 @@ func normalizeUnit(raw string) string {
 		return "mmol/L"
 	case "mg/dL", "mg/dl":
 		return "mg/dL"
+	case "umol/L", "umol/l", "µmol/L", "µmol/l":
+		return "umol/L"
 	case "%":
 		return "%"
 	default:

@@ -1,0 +1,59 @@
+meta {
+  name: 04 - Missing MRN Rejected (Legitimate Gap)
+  type: http
+  seq: 4
+}
+
+post {
+  url: {{baseUrl}}/api/v1/reconcile
+  body: json
+  auth: inherit
+}
+
+headers {
+  Content-Type: application/json
+}
+
+body:json {
+  {
+    "emrA": {
+      "mrn": "",
+      "assigning_authority": "HOSP_A_MRN",
+      "patient_name": "O'Connor, Sarah J.",
+      "dob": "1988-03-15",
+      "sex": "F",
+      "visit_timestamp": "2026-11-28 14:30:00",
+      "visit_timezone": "America/New_York",
+      "local_test_code": "GLUC_FAST",
+      "local_test_name": "Fasting Blood Glucose",
+      "result_value": "5.20",
+      "unit_text": "mmol/L",
+      "result_status": "F"
+    },
+    "emrB": {
+      "national_id": "NAT-99102",
+      "clinic_mrn": "42",
+      "first_name": "Sarah",
+      "last_name": "O'Connor",
+      "birth_date_dmy": "15/03/1988",
+      "gender": "female",
+      "visit_utc": "2026-11-28T19:30:00Z",
+      "coding_system": "LOINC",
+      "lab_code": "1558-6",
+      "lab_display": "Glucose [Mass/volume] in Serum or Plasma --fasting",
+      "numeric_value": 93.7,
+      "units": "mg/dL",
+      "workflow_state": "verified"
+    }
+  }
+}
+
+tests {
+  test("Rejects missing patient identifier with 400 Bad Request OperationOutcome", function () {
+    expect(res.getStatus()).to.equal(400);
+    const body = res.getBody();
+    expect(body.resourceType).to.equal("OperationOutcome");
+    expect(body.issue[0].severity).to.equal("error");
+    expect(body.issue[0].code).to.equal("invalid");
+  });
+}

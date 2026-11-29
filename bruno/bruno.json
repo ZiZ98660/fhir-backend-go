@@ -1,0 +1,9 @@
+{
+  "version": "1",
+  "name": "FHIR Dual-EMR Audit & Triage",
+  "type": "collection",
+  "ignore": [
+    "node_modules",
+    ".git"
+  ]
+}
