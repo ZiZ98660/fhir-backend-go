@@ -39,7 +39,7 @@ func main() {
 		log.Fatalf("Unable to connect to database: %v", err)
 	}
 	defer pool.Close()
-	startupCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	startupCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	if err := pool.Ping(startupCtx); err != nil {
 		log.Fatalf("Database connectivity check failed: %v", err)
@@ -76,12 +76,15 @@ func main() {
 		integration.Scope{TenantID: "synthetic-demo", SourceID: "synthetic-lis"},
 	)
 
+	reconcileHandler := handler.NewReconcileHandler()
+
 	mux := http.NewServeMux()
 	for path, fn := range map[string]http.HandlerFunc{
 		"/api/v1/Patient":             patientHandler.HandlePatient,
 		"/api/v1/Observation":         obsHandler.HandleObservation,
 		"/api/v1/Condition":           condHandler.HandleCondition,
 		"/api/v1/integration/results": integrationHandler.HandleResults,
+		"/api/v1/reconcile":           reconcileHandler.HandleReconcile,
 	} {
 		protected := middleware.AuthMiddleware(apiToken, fn)
 		mux.HandleFunc(path, protected)
