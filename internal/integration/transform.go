@@ -2,7 +2,6 @@ package integration
 
 import (
 	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"time"
@@ -14,15 +13,19 @@ import (
 // FHIR resources. It does not invent a ServiceRequest or Specimen: intake only
 // has an order mapping key and no specimen identity.
 func BuildTransactionBundle(scope Scope, patientID string, result Result, issuedAt time.Time) (json.RawMessage, string, string, error) {
+	if !internal.ValidID(scope.TenantID) || !internal.ValidID(scope.SourceID) {
+		return nil, "", "", internal.Invalid("invalid integration scope")
+	}
 	if !internal.ValidID(patientID) {
 		return nil, "", "", internal.Invalid("invalid mapped patient id")
 	}
 	issuedAt = issuedAt.UTC()
 	issued := issuedAt.Format(time.RFC3339Nano)
-	observationID := deterministicID(scope, result.ResultID, "Observation")
-	reportID := deterministicID(scope, result.ResultID, "DiagnosticReport")
-	observationURL := "urn:uuid:" + deterministicUUID(scope, result.ResultID, "Observation")
-	reportURL := "urn:uuid:" + deterministicUUID(scope, result.ResultID, "DiagnosticReport")
+	observationID := deterministicUUID(scope, result.ResultID, "Observation")
+	reportID := deterministicUUID(scope, result.ResultID, "DiagnosticReport")
+	observationURL := "urn:uuid:" + observationID
+	reportURL := "urn:uuid:" + reportID
+	resultNamespace := fmt.Sprintf("https://example.org/%s/%s/results", scope.TenantID, scope.SourceID)
 
 	code := internal.CodeableConcept{
 		Coding: []internal.Coding{{
@@ -35,7 +38,7 @@ func BuildTransactionBundle(scope Scope, patientID string, result Result, issued
 		ResourceType: "Observation",
 		ID:           observationID,
 		Identifier: []internal.Identifier{{
-			System: "https://example.org/synthetic-lis/results",
+			System: resultNamespace,
 			Value:  result.ResultID,
 		}},
 		Status: "final",
@@ -56,9 +59,17 @@ func BuildTransactionBundle(scope Scope, patientID string, result Result, issued
 	}
 
 	report := internal.DiagnosticReport{
-		ResourceType:      "DiagnosticReport",
-		ID:                reportID,
-		Status:            "final",
+		ResourceType: "DiagnosticReport",
+		ID:           reportID,
+		Identifier: []internal.Identifier{{
+			System: resultNamespace,
+			Value:  result.ResultID,
+		}},
+		Status: "final",
+		Category: []internal.CodeableConcept{{Coding: []internal.Coding{{
+			System: "http://terminology.hl7.org/CodeSystem/v2-0074",
+			Code:   "LAB", Display: "Laboratory",
+		}}}},
 		Code:              code,
 		Subject:           &patient,
 		EffectiveDateTime: &result.EffectiveDateTime,
@@ -69,8 +80,8 @@ func BuildTransactionBundle(scope Scope, patientID string, result Result, issued
 		return nil, "", "", err
 	}
 
-	// PUT and deterministic IDs let a receiving FHIR server repeat the bundle
-	// without creating a second Observation or DiagnosticReport.
+	// PUT and deterministic UUIDs align fullUrl, resource.id, and request.url so
+	// repeating the transaction bundle is idempotent and FHIR R4 compliant.
 	bundle := internal.Bundle{
 		ResourceType: "Bundle",
 		Type:         "transaction",
@@ -93,16 +104,6 @@ func BuildTransactionBundle(scope Scope, patientID string, result Result, issued
 		return nil, "", "", fmt.Errorf("marshal FHIR transaction bundle: %w", err)
 	}
 	return data, observationID, reportID, nil
-}
-
-func deterministicID(scope Scope, resultID, resourceType string) string {
-	key := scope.TenantID + "\x1f" + scope.SourceID + "\x1f" + resultID + "\x1f" + resourceType
-	sum := sha256.Sum256([]byte(key))
-	prefix := "obs-"
-	if resourceType == "DiagnosticReport" {
-		prefix = "dr-"
-	}
-	return prefix + hex.EncodeToString(sum[:16])
 }
 
 func deterministicUUID(scope Scope, resultID, resourceType string) string {

@@ -200,3 +200,65 @@ func TestPostgresIntakeConcurrentDeduplicationAndRollback(t *testing.T) {
 		t.Fatal("changed applied migration was ignored")
 	}
 }
+
+func TestPostgresTransformLifecycleAndStaleContext(t *testing.T) {
+	pool := database(t)
+	service := NewService(NewPostgresStore(pool))
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	scope := Scope{"synthetic-demo", "synthetic-lis"}
+	raw := sample(t)
+
+	// Unmatched receipt cannot be transformed (409 Conflict).
+	unmatched, _, err := service.Submit(ctx, scope, raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.Transform(ctx, scope, unmatched.ID); !errors.Is(err, internal.ErrConflict) {
+		t.Fatalf("expected ErrConflict transforming unmatched receipt, got %v", err)
+	}
+
+	// Provision mappings and submit a transformable receipt.
+	installMappings(t, pool, "p1")
+	raw2 := bytes.ReplaceAll(bytes.ReplaceAll(raw, []byte("demo-message-1"), []byte("demo-message-2")), []byte("demo-result-1"), []byte("demo-result-2"))
+	ready, _, err := service.Submit(ctx, scope, raw2)
+	if err != nil || ready.State != "ready_for_transformation" {
+		t.Fatalf("ready intake failed: %+v %v", ready, err)
+	}
+
+	bundle1, err := service.Transform(ctx, scope, ready.ID)
+	if err != nil {
+		t.Fatalf("transform failed: %v", err)
+	}
+	got, err := service.Get(ctx, scope, ready.ID)
+	if err != nil || got.State != "transformed" || got.ObservationID == "" || got.DiagnosticReportID == "" || got.TransformedAt == nil {
+		t.Fatalf("unexpected transformed receipt metadata: %+v %v", got, err)
+	}
+
+	// Idempotent replay returns exact same bundle without extra audit events.
+	bundle2, err := service.Transform(ctx, scope, ready.ID)
+	if err != nil || !bytes.Equal(bundle1, bundle2) {
+		t.Fatalf("transform replay mismatch: %v", err)
+	}
+	var eventCount int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM integration_events WHERE message_id=$1 AND event_type='transformed'`, ready.ID).Scan(&eventCount); err != nil || eventCount != 1 {
+		t.Fatalf("expected 1 transformed event, got %d (%v)", eventCount, err)
+	}
+
+	// Stale context: soft-delete patient after intake, before Transform.
+	raw3 := bytes.ReplaceAll(bytes.ReplaceAll(raw, []byte("demo-message-1"), []byte("demo-message-3")), []byte("demo-result-1"), []byte("demo-result-3"))
+	stale, _, err := service.Submit(ctx, scope, raw3)
+	if err != nil || stale.State != "ready_for_transformation" {
+		t.Fatalf("stale intake setup failed: %+v %v", stale, err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE patients SET deleted_at=clock_timestamp() WHERE id='p1'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.Transform(ctx, scope, stale.ID); !errors.Is(err, internal.ErrConflict) {
+		t.Fatalf("expected ErrConflict on deleted patient, got %v", err)
+	}
+	demoted, err := service.Get(ctx, scope, stale.ID)
+	if err != nil || demoted.State != "needs_reconciliation" || demoted.Reason != "context-stale-or-patient-deleted" {
+		t.Fatalf("expected demotion to needs_reconciliation, got %+v (%v)", demoted, err)
+	}
+}

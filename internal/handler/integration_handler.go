@@ -1,9 +1,11 @@
 package handler
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 
@@ -57,7 +59,22 @@ func (h *IntegrationHandler) HandleResults(w http.ResponseWriter, r *http.Reques
 			methodNotAllowed(w, "POST")
 			return
 		}
-		id := strings.TrimSuffix(strings.TrimPrefix(path, "/"), "/$transform")
+		id := strings.TrimPrefix(strings.TrimSuffix(path, "/$transform"), "/")
+		if id == "" {
+			internal.WriteOutcome(w, http.StatusNotFound, "not-found", "resource not found")
+			return
+		}
+		if r.Body != nil {
+			body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodySize))
+			if err != nil {
+				sendError(w, err)
+				return
+			}
+			if len(bytes.TrimSpace(body)) > 0 {
+				sendError(w, internal.Invalid("$transform does not accept a request body"))
+				return
+			}
+		}
 		bundle, err := h.service.Transform(r.Context(), h.scope, id)
 		if err != nil {
 			integrationError(w, err)
