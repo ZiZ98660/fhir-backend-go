@@ -42,14 +42,15 @@ type SpecimenCollection struct {
 }
 
 type DiagnosticReport struct {
-	ResourceType      string          `json:"resourceType"`
-	ID                string          `json:"id,omitempty"`
-	Meta              Meta            `json:"meta,omitzero"`
-	Identifier        []Identifier    `json:"identifier,omitempty"`
-	BasedOn           []Reference     `json:"basedOn,omitempty"`
-	Status            string          `json:"status"`            // Required by base R4.
-	Code              CodeableConcept `json:"code"`              // Required by base R4.
-	Subject           *Reference      `json:"subject,omitempty"` // Base optional; the future lab workflow will require patient context.
+	ResourceType      string            `json:"resourceType"`
+	ID                string            `json:"id,omitempty"`
+	Meta              Meta              `json:"meta,omitzero"`
+	Identifier        []Identifier      `json:"identifier,omitempty"`
+	BasedOn           []Reference       `json:"basedOn,omitempty"`
+	Status            string            `json:"status"` // Required by base R4.
+	Category          []CodeableConcept `json:"category,omitempty"`
+	Code              CodeableConcept   `json:"code"`              // Required by base R4.
+	Subject           *Reference        `json:"subject,omitempty"` // Base optional; the future lab workflow will require patient context.
 	EffectiveDateTime *string         `json:"effectiveDateTime,omitempty"`
 	Issued            *string         `json:"issued,omitempty"` // instant: a full timestamp, unlike partial dateTime values.
 	// Both are arrays in DiagnosticReport. Observation.specimen is a single reference.

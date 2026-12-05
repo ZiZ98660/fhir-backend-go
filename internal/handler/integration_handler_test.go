@@ -20,6 +20,7 @@ type intakeStore struct {
 	duplicate bool
 	failure   error
 	scope     integration.Scope
+	bundle    json.RawMessage
 }
 
 func (s *intakeStore) Receive(_ context.Context, scope integration.Scope, _ integration.Submission) (integration.Receipt, bool, error) {
@@ -34,8 +35,15 @@ func (s *intakeStore) Get(_ context.Context, scope integration.Scope, id string)
 	}
 	return integration.Receipt{ID: id, State: "needs_reconciliation"}, s.failure
 }
-func (s *intakeStore) Transform(context.Context, integration.Scope, string) (json.RawMessage, error) {
-	return nil, s.failure
+func (s *intakeStore) Transform(_ context.Context, scope integration.Scope, id string) (json.RawMessage, error) {
+	s.scope = scope
+	if s.failure != nil {
+		return nil, s.failure
+	}
+	if id != "msg-test" {
+		return nil, internal.ErrNotFound
+	}
+	return s.bundle, nil
 }
 func (s *intakeStore) Deliver(context.Context, integration.Scope, string, integration.Connector) (integration.DeliveryResult, error) {
 	return integration.DeliveryResult{StatusCode: 200, ResponseBody: `{"status":"ok"}`}, s.failure
@@ -98,6 +106,35 @@ func TestIntegrationIntakeHTTP(t *testing.T) {
 	w = request("POST", "/api/v1/integration/results", "test-token", "application/json", raw)
 	if w.Code != 500 || strings.Contains(w.Body.String(), "secret") {
 		t.Fatal("storage details leaked")
+	}
+
+	// /$transform endpoint tests
+	store.failure = nil
+	store.bundle = json.RawMessage(`{"resourceType":"Bundle","type":"transaction"}`)
+	if w := request("GET", "/api/v1/integration/results/msg-test/$transform", "test-token", "", nil); w.Code != 405 {
+		t.Fatalf("expected 405 on GET $transform, got %d", w.Code)
+	}
+	if w := request("POST", "/api/v1/integration/results/$transform", "test-token", "", nil); w.Code != 404 {
+		t.Fatalf("expected 404 on missing receipt id for $transform, got %d", w.Code)
+	}
+	if w := request("POST", "/api/v1/integration/results/msg-test/$transform", "test-token", "application/json", []byte(`{"unexpected":true}`)); w.Code != 400 {
+		t.Fatalf("expected 400 when body supplied to $transform, got %d", w.Code)
+	}
+	w = request("POST", "/api/v1/integration/results/msg-test/$transform", "test-token", "", nil)
+	if w.Code != 200 || w.Header().Get("Content-Type") != "application/fhir+json" || !strings.Contains(w.Body.String(), `"type":"transaction"`) {
+		t.Fatalf("expected 200 FHIR Bundle on $transform, got %d %s", w.Code, w.Body.String())
+	}
+	if w := request("POST", "/api/v1/integration/results/missing/$transform", "test-token", "", nil); w.Code != 404 {
+		t.Fatalf("expected 404 on missing receipt $transform, got %d", w.Code)
+	}
+	store.failure = internal.ErrConflict
+	if w := request("POST", "/api/v1/integration/results/msg-test/$transform", "test-token", "", nil); w.Code != 409 {
+		t.Fatalf("expected 409 on $transform conflict, got %d", w.Code)
+	}
+	store.failure = errors.New("secret patient value from database")
+	w = request("POST", "/api/v1/integration/results/msg-test/$transform", "test-token", "", nil)
+	if w.Code != 500 || strings.Contains(w.Body.String(), "secret") {
+		t.Fatalf("$transform leaked storage details: %d %s", w.Code, w.Body.String())
 	}
 
 	// Test deliver endpoint

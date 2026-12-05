@@ -192,6 +192,20 @@ func (s *PostgresStore) Transform(ctx context.Context, scope Scope, id string) (
 		result.PatientIdentifier.System, result.PatientIdentifier.Value,
 		result.OrderIdentifier.System, result.OrderIdentifier.Value, orderKey.String).Scan(&currentPatient)
 	if errors.Is(err, pgx.ErrNoRows) {
+		if _, err := tx.Exec(ctx, `UPDATE integration_messages
+			SET state='needs_reconciliation',
+				reason='context-stale-or-patient-deleted',
+				patient_id=NULL,
+				order_key=NULL
+			WHERE id=$1 AND state='ready_for_transformation'`, receiptID); err != nil {
+			return nil, err
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO integration_events (message_id,event_type) VALUES ($1,'needs_reconciliation')`, receiptID); err != nil {
+			return nil, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return nil, err
+		}
 		return nil, internal.ErrConflict
 	}
 	if err != nil {
