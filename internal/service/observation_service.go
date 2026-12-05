@@ -3,13 +3,16 @@ package service
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
-	jsonpatch "github.com/evanphx/json-patch/v5"
 	"go-fhir-phase1/internal"
 	"go-fhir-phase1/internal/repository"
+	"io"
 	"strconv"
 	"time"
+
+	jsonpatch "github.com/evanphx/json-patch/v5"
 )
 
 type ObservationService struct{ repo repository.ObservationStore }
@@ -19,17 +22,14 @@ func NewObservationService(repo repository.ObservationStore) *ObservationService
 }
 
 func (s *ObservationService) CreateObservation(ctx context.Context, o internal.Observation) (internal.Observation, error) {
-	// BEFORE (validation excerpt):
-	// if o.Subject.Reference == "" { return internal.Observation{}, errors.New("observation must have a subject reference") }
-	// if o.Code.Text == "" { return internal.Observation{}, errors.New("observation must have a code text") }
-	// NOW: Validate checks status/reference rules and accepts coding or text.
-	// Moving rules into a method is optional; correcting/expanding them is behavior.
 	if err := o.Validate(); err != nil {
 		return internal.Observation{}, err
 	}
-	// BEFORE: o.ID = "obs-fhir-123"; o.Meta.VersionID = "1"
-	// BUG FIX: each new observation gets a new ID. Helpers share creation defaults.
-	o.ID, o.Meta = newID("obs"), newMeta()
+	o.ID = "obs-" + rand.Text()
+	o.Meta = internal.Meta{
+		VersionID:   "1",
+		LastUpdated: time.Now().UTC().Format(time.RFC3339Nano),
+	}
 	data, err := json.Marshal(o)
 	if err != nil {
 		return internal.Observation{}, err
@@ -41,22 +41,27 @@ func (s *ObservationService) CreateObservation(ctx context.Context, o internal.O
 }
 
 func (s *ObservationService) GetObservationsForPatient(ctx context.Context, patient string) (internal.Bundle, error) {
-	// BEFORE: pass the patient query straight to the repository.
-	// NOW: normalize p1 or Patient/p1 to the ID needed by its patient_id column query.
 	id, err := internal.PatientSearchID(patient)
 	if err != nil {
 		return internal.Bundle{}, err
 	}
-	data, err := s.repo.GetObservationsByPatient(ctx, id)
+	documents, err := s.repo.GetObservationsByPatient(ctx, id)
 	if err != nil {
 		return internal.Bundle{}, err
 	}
-	return searchBundle[internal.Observation](data)
+	total := len(documents)
+	bundle := internal.Bundle{ResourceType: "Bundle", Type: "searchset", Total: &total}
+	for _, data := range documents {
+		o, err := decodeStoredObservation(data, "")
+		if err != nil {
+			return internal.Bundle{}, err
+		}
+		bundle.Entry = append(bundle.Entry, internal.BundleEntry{Resource: o})
+	}
+	return bundle, nil
 }
 
 func (s *ObservationService) GetObservationByID(ctx context.Context, id string) (internal.Observation, error) {
-	// NEW BEHAVIOR: the repository had this lookup, but the service/handler now
-	// expose it so an Observation instance URL can actually retrieve the record.
 	if !internal.ValidID(id) {
 		return internal.Observation{}, internal.Invalid("invalid observation id")
 	}
@@ -64,12 +69,31 @@ func (s *ObservationService) GetObservationByID(ctx context.Context, id string) 
 	if err != nil {
 		return internal.Observation{}, err
 	}
-	return decodeStored[internal.Observation](data, id)
+	return decodeStoredObservation(data, id)
 }
 
-// BEFORE: this resource had create/read only. NOW: PUT preserves identity and
-// records a new version; subject stays fixed so another patient's record cannot
-// be silently reassigned during an edit.
+func decodeStoredObservation(data []byte, expectedID string) (internal.Observation, error) {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	var o *internal.Observation
+	if err := decoder.Decode(&o); err != nil {
+		return internal.Observation{}, fmt.Errorf("decode stored resource: %w", err)
+	}
+	if o == nil {
+		return internal.Observation{}, fmt.Errorf("stored resource is null")
+	}
+	if err := decoder.Decode(new(any)); err != io.EOF {
+		return internal.Observation{}, fmt.Errorf("stored resource contains trailing data")
+	}
+	if !internal.ValidID(o.ID) || (expectedID != "" && o.ID != expectedID) {
+		return internal.Observation{}, fmt.Errorf("stored resource id is missing, invalid, or mismatched")
+	}
+	if err := o.Validate(); err != nil {
+		return internal.Observation{}, fmt.Errorf("invalid stored resource: %v", err)
+	}
+	return *o, nil
+}
+
 func (s *ObservationService) UpdateObservation(ctx context.Context, id string, resource internal.Observation, expectedVersion string) (internal.Observation, error) {
 	if !internal.ValidID(id) || resource.ID != id {
 		return internal.Observation{}, internal.Invalid("body id must match the resource id")
@@ -102,7 +126,10 @@ func (s *ObservationService) replaceObservation(ctx context.Context, current, re
 			return internal.Observation{}, fmt.Errorf("invalid stored Observation version")
 		}
 	}
-	resource.Meta = internal.Meta{VersionID: strconv.Itoa(n + 1), LastUpdated: time.Now().UTC().Format(time.RFC3339Nano)}
+	resource.Meta = internal.Meta{
+		VersionID:   strconv.Itoa(n + 1),
+		LastUpdated: time.Now().UTC().Format(time.RFC3339Nano),
+	}
 	data, err := json.Marshal(resource)
 	if err != nil {
 		return internal.Observation{}, err

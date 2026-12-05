@@ -9,11 +9,6 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
-// BEFORE: return the database error directly.
-// NOW: map pgx.ErrNoRows to ErrNotFound and SQLSTATE 23505 (unique violation)
-// to ErrConflict. Preserve other errors. The handler need not import pgx to
-// choose an HTTP status. errors.Is recognizes wrapped identity; errors.As extracts
-// a concrete PgError. OPTIONAL ABSTRACTION: do this mapping inline in each method.
 func storageError(err error) error {
 	if errors.Is(err, pgx.ErrNoRows) {
 		return internal.ErrNotFound
@@ -25,24 +20,18 @@ func storageError(err error) error {
 	return err
 }
 
-// BEFORE (old collection loop; inactive):
-//
-// defer rows.Close()
-// var results [][]byte
-//
-//	for rows.Next() {
-//	    var data []byte
-//	    if err := rows.Scan(&data); err != nil { continue }
-//	    results = append(results, data)
-//	}
-//
-// return results, nil
-//
-// NOW: pgx.CollectRows closes rows and reports scan/iteration failures.
-// RowTo[[]byte] scans one row into a byte slice; CollectRows gathers those slices.
-// WHY: continue hid scan failures; the old loop also omitted rows.Err().
-// A manual loop that returns scan errors and checks rows.Err() is equally valid.
-// Correcting error handling was needed; sharing the helper was optional.
 func collectData(rows pgx.Rows) ([][]byte, error) {
-	return pgx.CollectRows(rows, pgx.RowTo[[]byte])
+	defer rows.Close()
+	var results [][]byte
+	for rows.Next() {
+		var data []byte
+		if err := rows.Scan(&data); err != nil {
+			return nil, err
+		}
+		results = append(results, data)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return results, nil
 }

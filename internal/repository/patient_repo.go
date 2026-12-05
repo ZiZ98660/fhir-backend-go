@@ -168,10 +168,19 @@ func (r *PatientRepository) SearchPatients(ctx context.Context, identifier strin
 	if err != nil {
 		return nil, err
 	}
-	// BEFORE: rows.Next(), Scan(&data), and continue on scan errors.
-	// NOW: collection reports failures and closes rows. repository/errors.go
-	// contains the fuller commented-out old loop and the manual alternative.
-	return collectData(rows)
+	defer rows.Close()
+	var results [][]byte
+	for rows.Next() {
+		var doc []byte
+		if err := rows.Scan(&doc); err != nil {
+			return nil, err
+		}
+		results = append(results, doc)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return results, nil
 }
 
 func (r *PatientRepository) GetPatientByID(ctx context.Context, id string) ([]byte, error) {

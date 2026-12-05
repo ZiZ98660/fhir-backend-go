@@ -1,34 +1,35 @@
 package handler
 
 import (
+	"bytes"
+	"encoding/json"
+	"fmt"
 	"go-fhir-phase1/internal"
 	"go-fhir-phase1/internal/service"
+	"io"
+	"mime"
 	"net/http"
 	"strings"
+	"time"
 )
 
 type PatientHandler struct{ service *service.PatientService }
 
 func NewPatientHandler(s *service.PatientService) *PatientHandler { return &PatientHandler{service: s} }
 
-// LEARNING ROUTE: read POST first, then GET, then PUT/PATCH, then DELETE.
-// The handler still coordinates one request; helpers are ordinary function calls.
-// Compare the BEFORE excerpts here with the live code immediately below them.
 func (h *PatientHandler) HandlePatient(w http.ResponseWriter, r *http.Request) {
-	// History paths have more segments than an ordinary instance path. Keep this
-	// routing explicit instead of introducing a general-purpose routing abstraction.
 	parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/api/v1/Patient/"), "/")
 	if len(parts) >= 2 && parts[1] == "_history" {
 		h.handlePatientHistory(w, r, parts)
 		return
 	}
-	// BEFORE: patientID := r.URL.Query().Get("id")
-	// NOW: one parser handles both path IDs and the old query form, with checks.
+
 	id, err := requestID(r, "Patient")
 	if err != nil {
 		sendError(w, err)
 		return
 	}
+
 	switch r.Method {
 	case http.MethodGet:
 		if id != "" {
@@ -37,53 +38,80 @@ func (h *PatientHandler) HandlePatient(w http.ResponseWriter, r *http.Request) {
 				sendError(w, err)
 				return
 			}
-			// BEFORE: json.NewEncoder(w).Encode(patient)
-			// NOW: the shared writer also supplies version/timestamp headers.
-			writeResource(w, r, http.StatusOK, p, "Patient", p.ID, p.Meta)
+			w.Header().Set("Content-Type", "application/fhir+json")
+			if p.Meta.VersionID != "" {
+				w.Header().Set("ETag", "W/\""+p.Meta.VersionID+"\"")
+			}
+			if updated, err := time.Parse(time.RFC3339Nano, p.Meta.LastUpdated); err == nil {
+				w.Header().Set("Last-Modified", updated.UTC().Format(http.TimeFormat))
+			}
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(p)
 			return
 		}
+
 		bundle, err := h.service.SearchPatients(r.Context(), r.URL.Query().Get("identifier"), r.URL.Query().Get("search"))
 		if err != nil {
 			sendError(w, err)
 			return
 		}
-		writeBundle(w, r, bundle)
+		for i := range bundle.Entry {
+			if value, ok := bundle.Entry[i].Resource.(internal.Patient); ok {
+				bundle.Entry[i].FullUrl = resourceURL(r, "Patient", value.ID)
+			}
+		}
+		w.Header().Set("Content-Type", "application/fhir+json")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(bundle)
+
 	case http.MethodPost:
 		if id != "" {
 			methodNotAllowed(w, "GET, PUT, PATCH, DELETE")
 			return
 		}
-		// BEFORE (excerpt; inactive):
-		// var p internal.Patient
-		// if err := json.NewDecoder(r.Body).Decode(&p); err != nil {
-		//     h.sendOutcome(w, http.StatusBadRequest, "error", "invalid JSON")
-		//     return
-		// }
-		// NOW: the type argument selects Patient; http.go contains the read checks.
-		// The helper is optional. Keeping all those checks here would also work.
-		p, err := decodeResource[internal.Patient](w, r)
+		media, _, mediaErr := mime.ParseMediaType(r.Header.Get("Content-Type"))
+		if mediaErr != nil || (media != "application/fhir+json" && media != "application/json") {
+			sendError(w, fmt.Errorf("%w: expected application/fhir+json or application/json", internal.ErrUnsupportedMedia))
+			return
+		}
+		data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodySize))
 		if err != nil {
 			sendError(w, err)
 			return
 		}
-		// This step did not become another abstraction: the handler still calls
-		// the same service to validate and save, passing this request's context.
-		created, err := h.service.CreatePatient(r.Context(), p)
+		decoder := json.NewDecoder(bytes.NewReader(data))
+		decoder.DisallowUnknownFields()
+		var p *internal.Patient
+		if err := decoder.Decode(&p); err != nil {
+			sendError(w, internal.Invalid("invalid or unsupported JSON: %v", err))
+			return
+		}
+		if p == nil {
+			sendError(w, internal.Invalid("a resource object is required"))
+			return
+		}
+		if err := decoder.Decode(new(any)); err != io.EOF {
+			sendError(w, internal.Invalid("exactly one JSON resource is required"))
+			return
+		}
+
+		created, err := h.service.CreatePatient(r.Context(), *p)
 		if err != nil {
 			sendError(w, err)
 			return
 		}
-		// BEFORE: w.WriteHeader(http.StatusCreated); json.NewEncoder(w).Encode(createdPatient)
-		// NOW: the writer adds consistent response headers and the resource URL.
-		writeResource(w, r, http.StatusCreated, created, "Patient", created.ID, created.Meta)
+		w.Header().Set("Content-Type", "application/fhir+json")
+		if created.Meta.VersionID != "" {
+			w.Header().Set("ETag", "W/\""+created.Meta.VersionID+"\"")
+		}
+		if updatedAt, err := time.Parse(time.RFC3339Nano, created.Meta.LastUpdated); err == nil {
+			w.Header().Set("Last-Modified", updatedAt.UTC().Format(http.TimeFormat))
+		}
+		w.Header().Set("Location", resourceURL(r, "Patient", created.ID))
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(created)
+
 	case http.MethodPut, http.MethodPatch:
-		// BEFORE (excerpt from the former combined branch):
-		// case http.MethodPost, http.MethodPut, http.MethodPatch:
-		//     createdPatient, err := h.service.CreatePatient(r.Context(), p)
-		//
-		// BUG FIX, not just extraction: calling CreatePatient generated a new ID
-		// for PUT/PATCH. Now PUT supplies a replacement and PATCH supplies operations;
-		// both target an existing ID. No helper or generic was required to fix that.
 		if id == "" {
 			sendError(w, internal.Invalid("patient id is required in the URL"))
 			return
@@ -95,14 +123,39 @@ func (h *PatientHandler) HandlePatient(w http.ResponseWriter, r *http.Request) {
 		}
 		var updated internal.Patient
 		if r.Method == http.MethodPut {
-			p, decodeErr := decodeResource[internal.Patient](w, r)
-			if decodeErr != nil {
-				sendError(w, decodeErr)
+			media, _, mediaErr := mime.ParseMediaType(r.Header.Get("Content-Type"))
+			if mediaErr != nil || (media != "application/fhir+json" && media != "application/json") {
+				sendError(w, fmt.Errorf("%w: expected application/fhir+json or application/json", internal.ErrUnsupportedMedia))
 				return
 			}
-			updated, err = h.service.UpdatePatient(r.Context(), id, p, version)
+			data, readErr := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodySize))
+			if readErr != nil {
+				sendError(w, readErr)
+				return
+			}
+			decoder := json.NewDecoder(bytes.NewReader(data))
+			decoder.DisallowUnknownFields()
+			var p *internal.Patient
+			if err := decoder.Decode(&p); err != nil {
+				sendError(w, internal.Invalid("invalid or unsupported JSON: %v", err))
+				return
+			}
+			if p == nil {
+				sendError(w, internal.Invalid("a resource object is required"))
+				return
+			}
+			if err := decoder.Decode(new(any)); err != io.EOF {
+				sendError(w, internal.Invalid("exactly one JSON resource is required"))
+				return
+			}
+			updated, err = h.service.UpdatePatient(r.Context(), id, *p, version)
 		} else {
-			data, readErr := readBody(w, r, "application/json-patch+json")
+			media, _, mediaErr := mime.ParseMediaType(r.Header.Get("Content-Type"))
+			if mediaErr != nil || media != "application/json-patch+json" {
+				sendError(w, fmt.Errorf("%w: expected application/json-patch+json", internal.ErrUnsupportedMedia))
+				return
+			}
+			data, readErr := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodySize))
 			if readErr != nil {
 				sendError(w, readErr)
 				return
@@ -113,10 +166,17 @@ func (h *PatientHandler) HandlePatient(w http.ResponseWriter, r *http.Request) {
 			sendError(w, err)
 			return
 		}
-		writeResource(w, r, http.StatusOK, updated, "Patient", updated.ID, updated.Meta)
+		w.Header().Set("Content-Type", "application/fhir+json")
+		if updated.Meta.VersionID != "" {
+			w.Header().Set("ETag", "W/\""+updated.Meta.VersionID+"\"")
+		}
+		if updatedAt, err := time.Parse(time.RFC3339Nano, updated.Meta.LastUpdated); err == nil {
+			w.Header().Set("Last-Modified", updatedAt.UTC().Format(http.TimeFormat))
+		}
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(updated)
+
 	case http.MethodDelete:
-		// BEFORE: DELETE removed the database row. NOW: mark it deleted and save
-		// a history marker. Old versions stay readable through /_history.
 		version, err := ifMatch(r)
 		if err != nil {
 			sendError(w, err)
@@ -127,6 +187,7 @@ func (h *PatientHandler) HandlePatient(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
+
 	default:
 		methodNotAllowed(w, "GET, POST, PUT, PATCH, DELETE")
 	}
@@ -158,9 +219,18 @@ func (h *PatientHandler) handlePatientHistory(w http.ResponseWriter, r *http.Req
 			sendError(w, err)
 			return
 		}
-		writeResource(w, r, http.StatusOK, resource, "Patient", id, meta)
+		w.Header().Set("Content-Type", "application/fhir+json")
+		if meta.VersionID != "" {
+			w.Header().Set("ETag", "W/\""+meta.VersionID+"\"")
+		}
+		if updatedAt, err := time.Parse(time.RFC3339Nano, meta.LastUpdated); err == nil {
+			w.Header().Set("Last-Modified", updatedAt.UTC().Format(http.TimeFormat))
+		}
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(resource)
 		return
 	}
+
 	bundle, err := h.service.GetPatientHistory(r.Context(), id)
 	if err != nil {
 		sendError(w, err)
@@ -169,5 +239,7 @@ func (h *PatientHandler) handlePatientHistory(w http.ResponseWriter, r *http.Req
 	for i := range bundle.Entry {
 		bundle.Entry[i].FullUrl = resourceURL(r, "Patient", id)
 	}
-	writeBundle(w, r, bundle)
+	w.Header().Set("Content-Type", "application/fhir+json")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(bundle)
 }

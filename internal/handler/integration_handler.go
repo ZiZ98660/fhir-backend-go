@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"strings"
 
@@ -13,7 +15,6 @@ import (
 	"go-fhir-phase1/internal/integration"
 )
 
-// IntegrationHandler exposes an application JSON contract, not a FHIR endpoint.
 type IntegrationHandler struct {
 	service *integration.Service
 	scope   integration.Scope
@@ -31,7 +32,12 @@ func (h *IntegrationHandler) HandleResults(w http.ResponseWriter, r *http.Reques
 			methodNotAllowed(w, "POST")
 			return
 		}
-		data, err := readBody(w, r, "application/json")
+		media, _, mediaErr := mime.ParseMediaType(r.Header.Get("Content-Type"))
+		if mediaErr != nil || media != "application/json" {
+			sendError(w, fmt.Errorf("%w: expected application/json", internal.ErrUnsupportedMedia))
+			return
+		}
+		data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodySize))
 		if err != nil {
 			sendError(w, err)
 			return
@@ -90,7 +96,7 @@ func (h *IntegrationHandler) HandleResults(w http.ResponseWriter, r *http.Reques
 			methodNotAllowed(w, "POST")
 			return
 		}
-		id := strings.TrimSuffix(strings.TrimPrefix(path, "/"), "/$deliver")
+		id := strings.TrimPrefix(strings.TrimSuffix(path, "/$deliver"), "/")
 		destination := r.URL.Query().Get("destination")
 		result, err := h.service.Deliver(r.Context(), h.scope, id, destination)
 		if err != nil {
@@ -122,7 +128,5 @@ func integrationError(w http.ResponseWriter, err error) {
 		sendError(w, err)
 		return
 	}
-	// Database errors can include patient identifiers. Never pass them to the
-	// existing generic logger. A future structured logger can add safe categories.
 	internal.WriteOutcome(w, http.StatusInternalServerError, "exception", "integration storage unavailable")
 }

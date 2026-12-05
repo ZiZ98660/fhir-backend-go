@@ -105,7 +105,19 @@ func (r *ConditionRepository) GetConditionsByPatient(ctx context.Context, patien
 	if err != nil {
 		return nil, err
 	}
-	return collectData(rows)
+	defer rows.Close()
+	var results [][]byte
+	for rows.Next() {
+		var doc []byte
+		if err := rows.Scan(&doc); err != nil {
+			return nil, err
+		}
+		results = append(results, doc)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return results, nil
 }
 
 func (r *ConditionRepository) GetConditionByID(ctx context.Context, id string) ([]byte, error) {

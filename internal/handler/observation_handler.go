@@ -1,10 +1,16 @@
 package handler
 
 import (
+	"bytes"
+	"encoding/json"
+	"fmt"
 	"go-fhir-phase1/internal"
 	"go-fhir-phase1/internal/service"
+	"io"
+	"mime"
 	"net/http"
 	"strings"
+	"time"
 )
 
 type ObservationHandler struct{ service *service.ObservationService }
@@ -19,15 +25,13 @@ func (h *ObservationHandler) HandleObservation(w http.ResponseWriter, r *http.Re
 		h.handleObservationHistory(w, r, parts)
 		return
 	}
-	// BEFORE: GET only read ?patient= and returned a search result.
-	// NOW: requestID also lets GET /Observation/{id} retrieve one Observation.
-	// The Patient handler has the longer annotated before/after request walkthrough;
-	// these helpers perform the same HTTP tasks with Observation as the resource type.
+
 	id, err := requestID(r, "Observation")
 	if err != nil {
 		sendError(w, err)
 		return
 	}
+
 	switch r.Method {
 	case http.MethodGet:
 		if id != "" {
@@ -36,33 +40,78 @@ func (h *ObservationHandler) HandleObservation(w http.ResponseWriter, r *http.Re
 				sendError(w, err)
 				return
 			}
-			writeResource(w, r, http.StatusOK, o, "Observation", o.ID, o.Meta)
+			w.Header().Set("Content-Type", "application/fhir+json")
+			if o.Meta.VersionID != "" {
+				w.Header().Set("ETag", "W/\""+o.Meta.VersionID+"\"")
+			}
+			if updatedAt, err := time.Parse(time.RFC3339Nano, o.Meta.LastUpdated); err == nil {
+				w.Header().Set("Last-Modified", updatedAt.UTC().Format(http.TimeFormat))
+			}
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(o)
 			return
 		}
+
 		bundle, err := h.service.GetObservationsForPatient(r.Context(), r.URL.Query().Get("patient"))
 		if err != nil {
 			sendError(w, err)
 			return
 		}
-		writeBundle(w, r, bundle)
+		for i := range bundle.Entry {
+			if value, ok := bundle.Entry[i].Resource.(internal.Observation); ok {
+				bundle.Entry[i].FullUrl = resourceURL(r, "Observation", value.ID)
+			}
+		}
+		w.Header().Set("Content-Type", "application/fhir+json")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(bundle)
+
 	case http.MethodPost:
 		if id != "" {
 			methodNotAllowed(w, "GET, PUT, PATCH, DELETE")
 			return
 		}
-		// BEFORE: var o internal.Observation; json.NewDecoder(r.Body).Decode(&o)
-		// NOW: reuse body/decoding checks, then call the unchanged service boundary.
-		o, err := decodeResource[internal.Observation](w, r)
+		media, _, mediaErr := mime.ParseMediaType(r.Header.Get("Content-Type"))
+		if mediaErr != nil || (media != "application/fhir+json" && media != "application/json") {
+			sendError(w, fmt.Errorf("%w: expected application/fhir+json or application/json", internal.ErrUnsupportedMedia))
+			return
+		}
+		data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodySize))
 		if err != nil {
 			sendError(w, err)
 			return
 		}
-		created, err := h.service.CreateObservation(r.Context(), o)
+		decoder := json.NewDecoder(bytes.NewReader(data))
+		decoder.DisallowUnknownFields()
+		var o *internal.Observation
+		if err := decoder.Decode(&o); err != nil {
+			sendError(w, internal.Invalid("invalid or unsupported JSON: %v", err))
+			return
+		}
+		if o == nil {
+			sendError(w, internal.Invalid("a resource object is required"))
+			return
+		}
+		if err := decoder.Decode(new(any)); err != io.EOF {
+			sendError(w, internal.Invalid("exactly one JSON resource is required"))
+			return
+		}
+
+		created, err := h.service.CreateObservation(r.Context(), *o)
 		if err != nil {
 			sendError(w, err)
 			return
 		}
-		writeResource(w, r, http.StatusCreated, created, "Observation", created.ID, created.Meta)
+		w.Header().Set("Content-Type", "application/fhir+json")
+		if created.Meta.VersionID != "" {
+			w.Header().Set("ETag", "W/\""+created.Meta.VersionID+"\"")
+		}
+		if updatedAt, err := time.Parse(time.RFC3339Nano, created.Meta.LastUpdated); err == nil {
+			w.Header().Set("Last-Modified", updatedAt.UTC().Format(http.TimeFormat))
+		}
+		w.Header().Set("Location", resourceURL(r, "Observation", created.ID))
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(created)
 
 	case http.MethodPut, http.MethodPatch:
 		if id == "" {
@@ -76,14 +125,39 @@ func (h *ObservationHandler) HandleObservation(w http.ResponseWriter, r *http.Re
 		}
 		var updated internal.Observation
 		if r.Method == http.MethodPut {
-			resource, decodeErr := decodeResource[internal.Observation](w, r)
-			if decodeErr != nil {
-				sendError(w, decodeErr)
+			media, _, mediaErr := mime.ParseMediaType(r.Header.Get("Content-Type"))
+			if mediaErr != nil || (media != "application/fhir+json" && media != "application/json") {
+				sendError(w, fmt.Errorf("%w: expected application/fhir+json or application/json", internal.ErrUnsupportedMedia))
 				return
 			}
-			updated, err = h.service.UpdateObservation(r.Context(), id, resource, version)
+			data, readErr := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodySize))
+			if readErr != nil {
+				sendError(w, readErr)
+				return
+			}
+			decoder := json.NewDecoder(bytes.NewReader(data))
+			decoder.DisallowUnknownFields()
+			var resource *internal.Observation
+			if err := decoder.Decode(&resource); err != nil {
+				sendError(w, internal.Invalid("invalid or unsupported JSON: %v", err))
+				return
+			}
+			if resource == nil {
+				sendError(w, internal.Invalid("a resource object is required"))
+				return
+			}
+			if err := decoder.Decode(new(any)); err != io.EOF {
+				sendError(w, internal.Invalid("exactly one JSON resource is required"))
+				return
+			}
+			updated, err = h.service.UpdateObservation(r.Context(), id, *resource, version)
 		} else {
-			data, readErr := readBody(w, r, "application/json-patch+json")
+			media, _, mediaErr := mime.ParseMediaType(r.Header.Get("Content-Type"))
+			if mediaErr != nil || media != "application/json-patch+json" {
+				sendError(w, fmt.Errorf("%w: expected application/json-patch+json", internal.ErrUnsupportedMedia))
+				return
+			}
+			data, readErr := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodySize))
 			if readErr != nil {
 				sendError(w, readErr)
 				return
@@ -94,7 +168,16 @@ func (h *ObservationHandler) HandleObservation(w http.ResponseWriter, r *http.Re
 			sendError(w, err)
 			return
 		}
-		writeResource(w, r, http.StatusOK, updated, "Observation", updated.ID, updated.Meta)
+		w.Header().Set("Content-Type", "application/fhir+json")
+		if updated.Meta.VersionID != "" {
+			w.Header().Set("ETag", "W/\""+updated.Meta.VersionID+"\"")
+		}
+		if updatedAt, err := time.Parse(time.RFC3339Nano, updated.Meta.LastUpdated); err == nil {
+			w.Header().Set("Last-Modified", updatedAt.UTC().Format(http.TimeFormat))
+		}
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(updated)
+
 	case http.MethodDelete:
 		version, err := ifMatch(r)
 		if err != nil {
@@ -106,6 +189,7 @@ func (h *ObservationHandler) HandleObservation(w http.ResponseWriter, r *http.Re
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
+
 	default:
 		methodNotAllowed(w, "GET, POST, PUT, PATCH, DELETE")
 	}
@@ -137,9 +221,18 @@ func (h *ObservationHandler) handleObservationHistory(w http.ResponseWriter, r *
 			sendError(w, err)
 			return
 		}
-		writeResource(w, r, http.StatusOK, resource, "Observation", id, meta)
+		w.Header().Set("Content-Type", "application/fhir+json")
+		if meta.VersionID != "" {
+			w.Header().Set("ETag", "W/\""+meta.VersionID+"\"")
+		}
+		if updatedAt, err := time.Parse(time.RFC3339Nano, meta.LastUpdated); err == nil {
+			w.Header().Set("Last-Modified", updatedAt.UTC().Format(http.TimeFormat))
+		}
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(resource)
 		return
 	}
+
 	bundle, err := h.service.GetObservationHistory(r.Context(), id)
 	if err != nil {
 		sendError(w, err)
@@ -148,5 +241,7 @@ func (h *ObservationHandler) handleObservationHistory(w http.ResponseWriter, r *
 	for i := range bundle.Entry {
 		bundle.Entry[i].FullUrl = resourceURL(r, "Observation", id)
 	}
-	writeBundle(w, r, bundle)
+	w.Header().Set("Content-Type", "application/fhir+json")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(bundle)
 }

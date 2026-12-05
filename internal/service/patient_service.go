@@ -3,10 +3,12 @@ package service
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"go-fhir-phase1/internal"
 	"go-fhir-phase1/internal/repository"
+	"io"
 	"strconv"
 	"time"
 
@@ -19,34 +21,15 @@ func NewPatientService(repo repository.PatientStore) *PatientService {
 	return &PatientService{repo: repo}
 }
 
-// BEFORE (the simpler pre-cleanup CreatePatient, kept inactive for comparison):
-//
-//	func (s *PatientService) CreatePatient(ctx context.Context, p internal.Patient) (internal.Patient, error) {
-//	    if len(p.Name) == 0 || p.Name[0].Family == "" {
-//	        return internal.Patient{}, errors.New("at least one name with a family name is required")
-//	    }
-//	    p.ID = fmt.Sprintf("pt-%d", time.Now().UnixNano())
-//	    p.Meta = internal.Meta{
-//	        VersionID: "1",
-//	        LastUpdated: time.Now().Format(time.RFC3339),
-//	    }
-//	    data, err := json.Marshal(p)
-//	    if err != nil { return internal.Patient{}, err }
-//	    err = s.repo.SavePatient(ctx, p, data)
-//	    if err != nil { return internal.Patient{}, err }
-//	    return p, nil
-//	}
-//
-// NOW: Validate owns the supported checks; newID/newMeta share creation defaults.
-// Requiring a family name was our old application restriction, not a universal
-// Patient requirement. The marshal -> repository -> return flow remains.
-// OPTIONAL ABSTRACTION: those helpers could be explicit code here. The behavior
-// changes are the validation rules and collision-resistant ID generation.
 func (s *PatientService) CreatePatient(ctx context.Context, p internal.Patient) (internal.Patient, error) {
 	if err := p.Validate(); err != nil {
 		return internal.Patient{}, err
 	}
-	p.ID, p.Meta = newID("pt"), newMeta()
+	p.ID = "pt-" + rand.Text()
+	p.Meta = internal.Meta{
+		VersionID:   "1",
+		LastUpdated: time.Now().UTC().Format(time.RFC3339Nano),
+	}
 	data, err := json.Marshal(p)
 	if err != nil {
 		return internal.Patient{}, err
@@ -57,12 +40,6 @@ func (s *PatientService) CreatePatient(ctx context.Context, p internal.Patient) 
 	return p, nil
 }
 
-// PUT replaces an existing patient. This server does not support update-as-create.
-// BEFORE: there was no update service; the handler called CreatePatient.
-// That assigned a new ID, so it was not an update of the addressed patient.
-// NOW: check matching IDs -> validate -> read the current patient -> compare the
-// client's optional version -> prepare and perform a version-checked write.
-// These steps are update behavior, not a requirement to use abstractions.
 func (s *PatientService) UpdatePatient(ctx context.Context, id string, p internal.Patient, version string) (internal.Patient, error) {
 	if !internal.ValidID(id) {
 		return internal.Patient{}, internal.Invalid("valid patient id is required")
@@ -83,16 +60,6 @@ func (s *PatientService) UpdatePatient(ctx context.Context, id string, p interna
 	return s.replacePatient(ctx, current, p)
 }
 
-// BEFORE: no shared final update operation existed.
-// NOW: PUT and PATCH both finish here with a full Patient value to save.
-// WHY EXTRACT: both must preserve identity, validate, increment the version,
-// marshal, and perform a conditional write. Sharing avoids two sets of rules.
-// This private method is optional organization, not another service layer.
-// current is the old patient; p is the proposed replacement. Atoi converts the
-// stored version to an integer; Itoa converts the incremented version to a string.
-// The repository receives the OLD version separately as a write condition.
-// The guards also protect PATCH, which calls this method directly. PUT currently
-// checks IDs/validation twice; abstractions can introduce some repetition too.
 func (s *PatientService) replacePatient(ctx context.Context, current, p internal.Patient) (internal.Patient, error) {
 	if p.ID != current.ID {
 		return internal.Patient{}, internal.Invalid("body id must match the patient id in the URL")
@@ -108,7 +75,10 @@ func (s *PatientService) replacePatient(ctx context.Context, current, p internal
 			return internal.Patient{}, fmt.Errorf("invalid stored patient version")
 		}
 	}
-	p.Meta = internal.Meta{VersionID: strconv.Itoa(n + 1), LastUpdated: time.Now().UTC().Format(time.RFC3339Nano)}
+	p.Meta = internal.Meta{
+		VersionID:   strconv.Itoa(n + 1),
+		LastUpdated: time.Now().UTC().Format(time.RFC3339Nano),
+	}
 	data, err := json.Marshal(p)
 	if err != nil {
 		return internal.Patient{}, err
@@ -119,13 +89,6 @@ func (s *PatientService) replacePatient(ctx context.Context, current, p internal
 	return p, nil
 }
 
-// BEFORE: PATCH decoded a Patient body and called CreatePatient, just like POST.
-// There was no patch algorithm to restore as a simpler previous function.
-// NOW: decode instructions -> read Patient -> check version -> apply instructions
-// to its JSON -> decode the result -> call replacePatient. Unmentioned fields stay.
-// WHY THE LIBRARY: json-patch supplies the patch algorithm; we still own identity,
-// validation, versioning, and saving. Negative indexes are disabled and copy/output
-// sizes are bounded. Implementing PATCH adds behavior; it is not just extraction.
 func (s *PatientService) PatchPatient(ctx context.Context, id string, patchData []byte, version string) (internal.Patient, error) {
 	patch, err := jsonpatch.DecodePatch(patchData)
 	if err != nil || bytes.Equal(bytes.TrimSpace(patchData), []byte("null")) {
@@ -158,24 +121,24 @@ func (s *PatientService) PatchPatient(ctx context.Context, id string, patchData 
 	if err := decoder.Decode(&p); err != nil {
 		return internal.Patient{}, internal.Invalid("patch produced an unsupported patient: %v", err)
 	}
-	// Carry the version of the patched document into the atomic repository update.
 	return s.replacePatient(ctx, current, p)
 }
 
 func (s *PatientService) SearchPatients(ctx context.Context, identifier, searchTerm string) (internal.Bundle, error) {
-	data, err := s.repo.SearchPatients(ctx, identifier, searchTerm)
+	documents, err := s.repo.SearchPatients(ctx, identifier, searchTerm)
 	if err != nil {
 		return internal.Bundle{}, err
 	}
-	// BEFORE (simpler loop excerpt):
-	// for _, data := range dataList {
-	//     var p internal.Patient
-	//     if err := json.Unmarshal(data, &p); err != nil { continue }
-	//     bundle.Entry = append(bundle.Entry, internal.BundleEntry{Resource: p})
-	// }
-	// NOW: share the validated loop across resource types. Generics remove repeated
-	// loops; failing on corrupted data instead of skipping it is a separate choice.
-	return searchBundle[internal.Patient](data)
+	total := len(documents)
+	bundle := internal.Bundle{ResourceType: "Bundle", Type: "searchset", Total: &total}
+	for _, data := range documents {
+		p, err := decodeStoredPatient(data, "")
+		if err != nil {
+			return internal.Bundle{}, err
+		}
+		bundle.Entry = append(bundle.Entry, internal.BundleEntry{Resource: p})
+	}
+	return bundle, nil
 }
 
 func (s *PatientService) GetPatientByID(ctx context.Context, id string) (internal.Patient, error) {
@@ -186,13 +149,29 @@ func (s *PatientService) GetPatientByID(ctx context.Context, id string) (interna
 	if err != nil {
 		return internal.Patient{}, err
 	}
-	// BEFORE:
-	// var p internal.Patient
-	// if err := json.Unmarshal(data, &p); err != nil { return internal.Patient{}, err }
-	// return p, nil
-	// NOW: also reject unsupported fields, null, invalid values, and mismatched IDs.
-	// Sharing the implementation lets searches apply the same stored-data checks.
-	return decodeStored[internal.Patient](data, id)
+	return decodeStoredPatient(data, id)
+}
+
+func decodeStoredPatient(data []byte, expectedID string) (internal.Patient, error) {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	var p *internal.Patient
+	if err := decoder.Decode(&p); err != nil {
+		return internal.Patient{}, fmt.Errorf("decode stored resource: %w", err)
+	}
+	if p == nil {
+		return internal.Patient{}, fmt.Errorf("stored resource is null")
+	}
+	if err := decoder.Decode(new(any)); err != io.EOF {
+		return internal.Patient{}, fmt.Errorf("stored resource contains trailing data")
+	}
+	if !internal.ValidID(p.ID) || (expectedID != "" && p.ID != expectedID) {
+		return internal.Patient{}, fmt.Errorf("stored resource id is missing, invalid, or mismatched")
+	}
+	if err := p.Validate(); err != nil {
+		return internal.Patient{}, fmt.Errorf("invalid stored resource: %v", err)
+	}
+	return *p, nil
 }
 
 func (s *PatientService) DeletePatient(ctx context.Context, id, expectedVersion string) error {

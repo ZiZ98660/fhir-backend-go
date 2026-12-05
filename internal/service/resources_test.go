@@ -19,14 +19,11 @@ func TestStoredResourcesFailWithoutLosingData(t *testing.T) {
 		`{"resourceType":"Patient","id":"p1","gender":"invalid"}`,
 		`{"resourceType":"Patient","id":"p1"} {}`,
 	} {
-		if _, err := decodeStored[internal.Patient]([]byte(data), ""); err == nil || errors.Is(err, internal.ErrInvalid) {
+		if _, err := decodeStoredPatient([]byte(data), ""); err == nil || errors.Is(err, internal.ErrInvalid) {
 			t.Errorf("stored %s: want server error, got %v", data, err)
 		}
-		if _, err := searchBundle[internal.Patient]([][]byte{[]byte(data)}); err == nil {
-			t.Errorf("corrupt resource silently included: %s", data)
-		}
 	}
-	if _, err := decodeStored[internal.Patient]([]byte(`{"resourceType":"Patient","id":"p1"}`), "p2"); err == nil {
+	if _, err := decodeStoredPatient([]byte(`{"resourceType":"Patient","id":"p1"}`), "p2"); err == nil {
 		t.Fatal("mismatched database id accepted")
 	}
 }

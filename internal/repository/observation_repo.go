@@ -105,7 +105,19 @@ func (r *ObservationRepository) GetObservationsByPatient(ctx context.Context, pa
 	if err != nil {
 		return nil, err
 	}
-	return collectData(rows)
+	defer rows.Close()
+	var results [][]byte
+	for rows.Next() {
+		var doc []byte
+		if err := rows.Scan(&doc); err != nil {
+			return nil, err
+		}
+		results = append(results, doc)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return results, nil
 }
 
 func (r *ObservationRepository) GetObservationByID(ctx context.Context, id string) ([]byte, error) {

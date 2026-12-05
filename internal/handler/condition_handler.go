@@ -1,10 +1,16 @@
 package handler
 
 import (
+	"bytes"
+	"encoding/json"
+	"fmt"
 	"go-fhir-phase1/internal"
 	"go-fhir-phase1/internal/service"
+	"io"
+	"mime"
 	"net/http"
 	"strings"
+	"time"
 )
 
 type ConditionHandler struct{ service *service.ConditionService }
@@ -19,15 +25,13 @@ func (h *ConditionHandler) HandleCondition(w http.ResponseWriter, r *http.Reques
 		h.handleConditionHistory(w, r, parts)
 		return
 	}
-	// BEFORE: GET only read ?patient=; POST decoded directly inside this handler.
-	// NOW: an ID can select one Condition, and HTTP checks/writers are shared.
-	// This does not add a layer: http.go is another file in this same package.
-	// See patient_handler.go for the expanded BEFORE/ NOW comparisons of that flow.
+
 	id, err := requestID(r, "Condition")
 	if err != nil {
 		sendError(w, err)
 		return
 	}
+
 	switch r.Method {
 	case http.MethodGet:
 		if id != "" {
@@ -36,33 +40,78 @@ func (h *ConditionHandler) HandleCondition(w http.ResponseWriter, r *http.Reques
 				sendError(w, err)
 				return
 			}
-			writeResource(w, r, http.StatusOK, c, "Condition", c.ID, c.Meta)
+			w.Header().Set("Content-Type", "application/fhir+json")
+			if c.Meta.VersionID != "" {
+				w.Header().Set("ETag", "W/\""+c.Meta.VersionID+"\"")
+			}
+			if updatedAt, err := time.Parse(time.RFC3339Nano, c.Meta.LastUpdated); err == nil {
+				w.Header().Set("Last-Modified", updatedAt.UTC().Format(http.TimeFormat))
+			}
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(c)
 			return
 		}
+
 		bundle, err := h.service.GetConditionsForPatient(r.Context(), r.URL.Query().Get("patient"))
 		if err != nil {
 			sendError(w, err)
 			return
 		}
-		writeBundle(w, r, bundle)
+		for i := range bundle.Entry {
+			if value, ok := bundle.Entry[i].Resource.(internal.Condition); ok {
+				bundle.Entry[i].FullUrl = resourceURL(r, "Condition", value.ID)
+			}
+		}
+		w.Header().Set("Content-Type", "application/fhir+json")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(bundle)
+
 	case http.MethodPost:
 		if id != "" {
 			methodNotAllowed(w, "GET, PUT, PATCH, DELETE")
 			return
 		}
-		// BEFORE: var c internal.Condition; json.NewDecoder(r.Body).Decode(&c)
-		// The generic call is optional reuse; the read limits and checks are behavior.
-		c, err := decodeResource[internal.Condition](w, r)
+		media, _, mediaErr := mime.ParseMediaType(r.Header.Get("Content-Type"))
+		if mediaErr != nil || (media != "application/fhir+json" && media != "application/json") {
+			sendError(w, fmt.Errorf("%w: expected application/fhir+json or application/json", internal.ErrUnsupportedMedia))
+			return
+		}
+		data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodySize))
 		if err != nil {
 			sendError(w, err)
 			return
 		}
-		created, err := h.service.CreateCondition(r.Context(), c)
+		decoder := json.NewDecoder(bytes.NewReader(data))
+		decoder.DisallowUnknownFields()
+		var c *internal.Condition
+		if err := decoder.Decode(&c); err != nil {
+			sendError(w, internal.Invalid("invalid or unsupported JSON: %v", err))
+			return
+		}
+		if c == nil {
+			sendError(w, internal.Invalid("a resource object is required"))
+			return
+		}
+		if err := decoder.Decode(new(any)); err != io.EOF {
+			sendError(w, internal.Invalid("exactly one JSON resource is required"))
+			return
+		}
+
+		created, err := h.service.CreateCondition(r.Context(), *c)
 		if err != nil {
 			sendError(w, err)
 			return
 		}
-		writeResource(w, r, http.StatusCreated, created, "Condition", created.ID, created.Meta)
+		w.Header().Set("Content-Type", "application/fhir+json")
+		if created.Meta.VersionID != "" {
+			w.Header().Set("ETag", "W/\""+created.Meta.VersionID+"\"")
+		}
+		if updatedAt, err := time.Parse(time.RFC3339Nano, created.Meta.LastUpdated); err == nil {
+			w.Header().Set("Last-Modified", updatedAt.UTC().Format(http.TimeFormat))
+		}
+		w.Header().Set("Location", resourceURL(r, "Condition", created.ID))
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(created)
 
 	case http.MethodPut, http.MethodPatch:
 		if id == "" {
@@ -76,14 +125,39 @@ func (h *ConditionHandler) HandleCondition(w http.ResponseWriter, r *http.Reques
 		}
 		var updated internal.Condition
 		if r.Method == http.MethodPut {
-			resource, decodeErr := decodeResource[internal.Condition](w, r)
-			if decodeErr != nil {
-				sendError(w, decodeErr)
+			media, _, mediaErr := mime.ParseMediaType(r.Header.Get("Content-Type"))
+			if mediaErr != nil || (media != "application/fhir+json" && media != "application/json") {
+				sendError(w, fmt.Errorf("%w: expected application/fhir+json or application/json", internal.ErrUnsupportedMedia))
 				return
 			}
-			updated, err = h.service.UpdateCondition(r.Context(), id, resource, version)
+			data, readErr := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodySize))
+			if readErr != nil {
+				sendError(w, readErr)
+				return
+			}
+			decoder := json.NewDecoder(bytes.NewReader(data))
+			decoder.DisallowUnknownFields()
+			var resource *internal.Condition
+			if err := decoder.Decode(&resource); err != nil {
+				sendError(w, internal.Invalid("invalid or unsupported JSON: %v", err))
+				return
+			}
+			if resource == nil {
+				sendError(w, internal.Invalid("a resource object is required"))
+				return
+			}
+			if err := decoder.Decode(new(any)); err != io.EOF {
+				sendError(w, internal.Invalid("exactly one JSON resource is required"))
+				return
+			}
+			updated, err = h.service.UpdateCondition(r.Context(), id, *resource, version)
 		} else {
-			data, readErr := readBody(w, r, "application/json-patch+json")
+			media, _, mediaErr := mime.ParseMediaType(r.Header.Get("Content-Type"))
+			if mediaErr != nil || media != "application/json-patch+json" {
+				sendError(w, fmt.Errorf("%w: expected application/json-patch+json", internal.ErrUnsupportedMedia))
+				return
+			}
+			data, readErr := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodySize))
 			if readErr != nil {
 				sendError(w, readErr)
 				return
@@ -94,7 +168,16 @@ func (h *ConditionHandler) HandleCondition(w http.ResponseWriter, r *http.Reques
 			sendError(w, err)
 			return
 		}
-		writeResource(w, r, http.StatusOK, updated, "Condition", updated.ID, updated.Meta)
+		w.Header().Set("Content-Type", "application/fhir+json")
+		if updated.Meta.VersionID != "" {
+			w.Header().Set("ETag", "W/\""+updated.Meta.VersionID+"\"")
+		}
+		if updatedAt, err := time.Parse(time.RFC3339Nano, updated.Meta.LastUpdated); err == nil {
+			w.Header().Set("Last-Modified", updatedAt.UTC().Format(http.TimeFormat))
+		}
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(updated)
+
 	case http.MethodDelete:
 		version, err := ifMatch(r)
 		if err != nil {
@@ -106,6 +189,7 @@ func (h *ConditionHandler) HandleCondition(w http.ResponseWriter, r *http.Reques
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
+
 	default:
 		methodNotAllowed(w, "GET, POST, PUT, PATCH, DELETE")
 	}
@@ -137,9 +221,18 @@ func (h *ConditionHandler) handleConditionHistory(w http.ResponseWriter, r *http
 			sendError(w, err)
 			return
 		}
-		writeResource(w, r, http.StatusOK, resource, "Condition", id, meta)
+		w.Header().Set("Content-Type", "application/fhir+json")
+		if meta.VersionID != "" {
+			w.Header().Set("ETag", "W/\""+meta.VersionID+"\"")
+		}
+		if updatedAt, err := time.Parse(time.RFC3339Nano, meta.LastUpdated); err == nil {
+			w.Header().Set("Last-Modified", updatedAt.UTC().Format(http.TimeFormat))
+		}
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(resource)
 		return
 	}
+
 	bundle, err := h.service.GetConditionHistory(r.Context(), id)
 	if err != nil {
 		sendError(w, err)
@@ -148,5 +241,7 @@ func (h *ConditionHandler) handleConditionHistory(w http.ResponseWriter, r *http
 	for i := range bundle.Entry {
 		bundle.Entry[i].FullUrl = resourceURL(r, "Condition", id)
 	}
-	writeBundle(w, r, bundle)
+	w.Header().Set("Content-Type", "application/fhir+json")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(bundle)
 }

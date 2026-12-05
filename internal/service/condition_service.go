@@ -3,13 +3,16 @@ package service
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
-	jsonpatch "github.com/evanphx/json-patch/v5"
 	"go-fhir-phase1/internal"
 	"go-fhir-phase1/internal/repository"
+	"io"
 	"strconv"
 	"time"
+
+	jsonpatch "github.com/evanphx/json-patch/v5"
 )
 
 type ConditionService struct{ repo repository.ConditionStore }
@@ -19,13 +22,14 @@ func NewConditionService(repo repository.ConditionStore) *ConditionService {
 }
 
 func (s *ConditionService) CreateCondition(ctx context.Context, c internal.Condition) (internal.Condition, error) {
-	// BEFORE: check nonempty subject.reference and code.text here, then generate
-	// fmt.Sprintf("cond-%d", time.Now().UnixNano()) and assign metadata inline.
-	// NOW: reusable validation and creation defaults. The marshal/save flow remains.
 	if err := c.Validate(); err != nil {
 		return internal.Condition{}, err
 	}
-	c.ID, c.Meta = newID("cond"), newMeta()
+	c.ID = "cond-" + rand.Text()
+	c.Meta = internal.Meta{
+		VersionID:   "1",
+		LastUpdated: time.Now().UTC().Format(time.RFC3339Nano),
+	}
 	data, err := json.Marshal(c)
 	if err != nil {
 		return internal.Condition{}, err
@@ -37,23 +41,27 @@ func (s *ConditionService) CreateCondition(ctx context.Context, c internal.Condi
 }
 
 func (s *ConditionService) GetConditionsForPatient(ctx context.Context, patient string) (internal.Bundle, error) {
-	// BEFORE: always prefix the supplied query with "Patient/".
-	// NOW: normalize first so Patient/p1 does not become Patient/Patient/p1.
-	// The JSONB repository query still needs the full local reference, not just p1.
 	id, err := internal.PatientSearchID(patient)
 	if err != nil {
 		return internal.Bundle{}, err
 	}
-	data, err := s.repo.GetConditionsByPatient(ctx, "Patient/"+id)
+	documents, err := s.repo.GetConditionsByPatient(ctx, "Patient/"+id)
 	if err != nil {
 		return internal.Bundle{}, err
 	}
-	return searchBundle[internal.Condition](data)
+	total := len(documents)
+	bundle := internal.Bundle{ResourceType: "Bundle", Type: "searchset", Total: &total}
+	for _, data := range documents {
+		c, err := decodeStoredCondition(data, "")
+		if err != nil {
+			return internal.Bundle{}, err
+		}
+		bundle.Entry = append(bundle.Entry, internal.BundleEntry{Resource: c})
+	}
+	return bundle, nil
 }
 
 func (s *ConditionService) GetConditionByID(ctx context.Context, id string) (internal.Condition, error) {
-	// NEW BEHAVIOR: expose the repository's ID lookup as a readable instance URL,
-	// with the same stored-data checks as the other resource services.
 	if !internal.ValidID(id) {
 		return internal.Condition{}, internal.Invalid("invalid condition id")
 	}
@@ -61,12 +69,31 @@ func (s *ConditionService) GetConditionByID(ctx context.Context, id string) (int
 	if err != nil {
 		return internal.Condition{}, err
 	}
-	return decodeStored[internal.Condition](data, id)
+	return decodeStoredCondition(data, id)
 }
 
-// BEFORE: this resource had create/read only. NOW: PUT preserves identity and
-// records a new version; subject stays fixed so another patient's record cannot
-// be silently reassigned during an edit.
+func decodeStoredCondition(data []byte, expectedID string) (internal.Condition, error) {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	var c *internal.Condition
+	if err := decoder.Decode(&c); err != nil {
+		return internal.Condition{}, fmt.Errorf("decode stored resource: %w", err)
+	}
+	if c == nil {
+		return internal.Condition{}, fmt.Errorf("stored resource is null")
+	}
+	if err := decoder.Decode(new(any)); err != io.EOF {
+		return internal.Condition{}, fmt.Errorf("stored resource contains trailing data")
+	}
+	if !internal.ValidID(c.ID) || (expectedID != "" && c.ID != expectedID) {
+		return internal.Condition{}, fmt.Errorf("stored resource id is missing, invalid, or mismatched")
+	}
+	if err := c.Validate(); err != nil {
+		return internal.Condition{}, fmt.Errorf("invalid stored resource: %v", err)
+	}
+	return *c, nil
+}
+
 func (s *ConditionService) UpdateCondition(ctx context.Context, id string, resource internal.Condition, expectedVersion string) (internal.Condition, error) {
 	if !internal.ValidID(id) || resource.ID != id {
 		return internal.Condition{}, internal.Invalid("body id must match the resource id")
@@ -99,7 +126,10 @@ func (s *ConditionService) replaceCondition(ctx context.Context, current, resour
 			return internal.Condition{}, fmt.Errorf("invalid stored Condition version")
 		}
 	}
-	resource.Meta = internal.Meta{VersionID: strconv.Itoa(n + 1), LastUpdated: time.Now().UTC().Format(time.RFC3339Nano)}
+	resource.Meta = internal.Meta{
+		VersionID:   strconv.Itoa(n + 1),
+		LastUpdated: time.Now().UTC().Format(time.RFC3339Nano),
+	}
 	data, err := json.Marshal(resource)
 	if err != nil {
 		return internal.Condition{}, err
