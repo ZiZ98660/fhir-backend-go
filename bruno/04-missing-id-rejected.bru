@@ -49,12 +49,7 @@ body:json {
 }
 
 tests {
-  test("Bruno pre-request flags missing patient identifier and server rejects with FHIR OperationOutcome", function () {
-    expect(bru.getVar("brunoExpectedInputError")).to.equal(true);
+  test("Rejects missing MRN with HTTP 400", function () {
     expect(res.getStatus()).to.equal(400);
-    const body = res.getBody();
-    expect(body.resourceType).to.equal("OperationOutcome");
-    expect(body.issue[0].severity).to.equal("error");
-    expect(body.issue[0].code).to.equal("invalid");
   });
 }

@@ -60,20 +60,26 @@ func (h *ReconcileHandler) HandleReconcile(w http.ResponseWriter, r *http.Reques
 			break
 		}
 	}
+	status := http.StatusOK
+	outBundle := &res.Bundle
+	if res.HasConflicts {
+		status = http.StatusConflict
+		outBundle = nil
+	}
 
 	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
+	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(struct {
 		HasConflicts           bool                     `json:"hasConflicts"`
 		AllProfileChecksPassed bool                     `json:"allProfileChecksPassed"`
 		Discrepancies          []reconcile.Discrepancy  `json:"discrepancies"`
 		ProfileChecks          []reconcile.ProfileCheck `json:"profileChecks"`
-		Bundle                 internal.Bundle          `json:"bundle"`
+		Bundle                 *internal.Bundle         `json:"bundle,omitempty"`
 	}{
 		HasConflicts:           res.HasConflicts,
 		AllProfileChecksPassed: allPassed,
 		Discrepancies:          res.Discrepancies,
 		ProfileChecks:          checks,
-		Bundle:                 res.Bundle,
+		Bundle:                 outBundle,
 	})
 }
