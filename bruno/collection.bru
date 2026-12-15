@@ -13,6 +13,7 @@ script:pre-request {
   }
   bru.setVar("auditRunAt", new Date().toISOString());
 
+  // Preseeded pure helpers; the live audit logic invokes them during recording.
   const normGender = (g) => {
     const v = String(g || "").trim().toLowerCase();
     if (v === "f" || v === "female") return "female";
