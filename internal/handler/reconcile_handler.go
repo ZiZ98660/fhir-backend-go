@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"log"
 	"net/http"
 
 	"go-fhir-phase1/internal"
@@ -12,7 +13,7 @@ import (
 
 // ReconcileHandler exposes POST /api/v1/reconcile for testing dual-EMR
 // export reconciliation and FHIR profile checks over HTTP/Postman.
-type ReconcileHandler struct{}
+type ReconcileHandler struct{ n int }
 
 func NewReconcileHandler() *ReconcileHandler {
 	return &ReconcileHandler{}
@@ -28,6 +29,7 @@ func (h *ReconcileHandler) HandleReconcile(w http.ResponseWriter, r *http.Reques
 		methodNotAllowed(w, "POST")
 		return
 	}
+	h.n++
 	data, err := readBody(w, r, "application/json")
 	if err != nil {
 		sendError(w, err)
@@ -56,6 +58,12 @@ func (h *ReconcileHandler) HandleReconcile(w http.ResponseWriter, r *http.Reques
 	if res.HasConflicts {
 		status = http.StatusConflict
 		outBundle = nil
+	}
+
+	for _, d := range res.Discrepancies {
+		if d.Severity != "reconciled" {
+			log.Printf("CLIA-AUDIT - req #%d | status %d | discrepancy %+v", h.n, status, d)
+		}
 	}
 
 	checks := reconcile.ValidateFHIRProfile(res.Bundle)

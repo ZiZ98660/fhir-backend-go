@@ -77,7 +77,7 @@ func TestReconcileEquivalentDifferentFormats(t *testing.T) {
 func TestReconcileDetectsClinicalDisagreements(t *testing.T) {
 	a := sampleEMRA()
 	b := sampleEMRB()
-	b.Gender = "male"                  // Disagrees with EMR-A "F"
+	b.Gender = "male"                   // Disagrees with EMR-A "F"
 	b.NumericValue = json.Number("210") // ~11.65 mmol/L, disagrees with 5.20 mmol/L
 	b.VisitUTC = "2026-11-28T21:00:00Z" // Off by 90 minutes
 
@@ -125,5 +125,21 @@ func TestReconcileCreatinineAcrossUnits(t *testing.T) {
 		if !c.Passed {
 			t.Errorf("FHIR profile check failed: %s (%s)", c.Rule, c.Detail)
 		}
+	}
+}
+
+func TestReconcileLifeCycle(t *testing.T) {
+	a, b := sampleEMRA(), sampleEMRB()
+	a.ResultStatus, a.ResultValue = "P", "5.80"
+	if r, err := Reconcile(a, b); err != nil || r.HasConflicts {
+		t.Fatal("prelim->final")
+	}
+	a.ResultStatus, b.WorkflowState = "F", "corrected"
+	if r, err := Reconcile(a, b); err != nil || r.HasConflicts {
+		t.Fatal("prelim->final")
+	}
+	b.Gender = "male"
+	if r, err := Reconcile(a, b); err != nil || !r.HasConflicts {
+		t.Fatal("prelim->final")
 	}
 }

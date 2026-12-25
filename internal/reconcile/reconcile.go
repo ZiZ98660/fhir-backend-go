@@ -123,8 +123,23 @@ func Reconcile(a EMRAExport, b EMRBExport) (Result, error) {
 	}
 
 	// 7. Numeric value & unit reconciliation (glucose mmol/L <-> mg/dL, creatinine umol/L <-> mg/dL).
+	stA, stB := factA.Status, factB.Status
+	rank := map[string]int{
+		"preliminary": 1, "final": 2, "corrected": 3,
+	}
+	obsStatus := factA.Status
 	canonicalVal, canonicalUnit, err := reconcileValue(factA, factB)
-	if err != nil {
+	if !hasConflicts && rank[stA] != rank[stB] {
+		if rank[stB] > rank[stA] {
+			obsStatus, canonicalUnit, canonicalVal = factB.Status, factB.UnitUCUM, factB.RawValueString
+		}
+		addDiscrepancy("Observation status",
+			fmt.Sprintf("%s %s %s", factA.Status, factA.RawValueString, factA.UnitUCUM),
+			fmt.Sprintf("%s %s %s", factB.Status, factB.RawValueString, factB.UnitUCUM),
+			fmt.Sprintf("superseded by %s", obsStatus),
+			"superseded",
+		)
+	} else if err != nil {
 		addDiscrepancy(
 			"observation.valueQuantity",
 			fmt.Sprintf("%s %s", factA.RawValueString, factA.UnitUCUM),
@@ -161,7 +176,7 @@ func Reconcile(a EMRAExport, b EMRBExport) (Result, error) {
 	observation := internal.Observation{
 		ResourceType: "Observation",
 		ID:           obsID,
-		Status:       factA.Status,
+		Status:       obsStatus,
 		Category: []internal.CodeableConcept{{
 			Coding: []internal.Coding{{
 				System:  "http://terminology.hl7.org/CodeSystem/observation-category",
