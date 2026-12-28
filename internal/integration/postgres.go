@@ -15,9 +15,21 @@ import (
 	"go-fhir-phase1/internal"
 )
 
-type PostgresStore struct{ pool *pgxpool.Pool }
+const defaultDeliveryLease = 30 * time.Second
+
+type PostgresStore struct {
+	pool          *pgxpool.Pool
+	leaseDuration time.Duration
+}
 
 func NewPostgresStore(pool *pgxpool.Pool) *PostgresStore { return &PostgresStore{pool: pool} }
+
+func (s *PostgresStore) deliveryLease() time.Duration {
+	if s.leaseDuration <= 0 {
+		return defaultDeliveryLease
+	}
+	return s.leaseDuration
+}
 
 func (s *PostgresStore) Receive(ctx context.Context, scope Scope, message Submission) (Receipt, bool, error) {
 	tx, err := s.pool.Begin(ctx)
@@ -254,13 +266,62 @@ func (s *PostgresStore) Transform(ctx context.Context, scope Scope, id string) (
 	return bundle, nil
 }
 
-// Deliver executes outbound delivery to an external EMR via the Connector interface.
-// If already delivered, it returns the recorded response idempotently.
-// If the delivery attempt fails, attempts are tracked durably for safe retry.
-func (s *PostgresStore) Deliver(ctx context.Context, scope Scope, id string, connector Connector) (DeliveryResult, error) {
-	tx, err := s.pool.Begin(ctx)
+type deliveryClaim struct {
+	alreadyDelivered bool
+	cached           DeliveryResult
+	jobID            string
+	leaseToken       string
+	payload          []byte
+	attemptCount     int
+	maxAttempts      int
+}
+
+func deliverWithLease(
+	ctx context.Context,
+	claim func(context.Context) (deliveryClaim, error),
+	complete func(context.Context, deliveryClaim, DeliveryResult, error) (DeliveryResult, error),
+	connector Connector,
+) (DeliveryResult, error) {
+	claimed, err := claim(ctx)
 	if err != nil {
 		return DeliveryResult{}, err
+	}
+	if claimed.alreadyDelivered {
+		return claimed.cached, nil
+	}
+
+	// Outbound network I/O runs outside any database transaction so slow EMRs
+	// never hold PostgreSQL connections or row locks.
+	res, deliverErr := connector.Deliver(ctx, claimed.payload)
+
+	// Record the delivery outcome even if the caller's context was canceled
+	// immediately after the external EMR responded.
+	recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+
+	return complete(recordCtx, claimed, res, deliverErr)
+}
+
+// Deliver executes outbound delivery to an external EMR via a two-transaction
+// lease pattern (Claim -> HTTP I/O -> Complete). If already delivered, it
+// returns the recorded response idempotently.
+func (s *PostgresStore) Deliver(ctx context.Context, scope Scope, id string, connector Connector) (DeliveryResult, error) {
+	return deliverWithLease(
+		ctx,
+		func(claimCtx context.Context) (deliveryClaim, error) {
+			return s.claimDeliveryJob(claimCtx, scope, id, connector.Destination())
+		},
+		func(completeCtx context.Context, claim deliveryClaim, res DeliveryResult, deliverErr error) (DeliveryResult, error) {
+			return s.completeDeliveryJob(completeCtx, id, claim, res, deliverErr)
+		},
+		connector,
+	)
+}
+
+func (s *PostgresStore) claimDeliveryJob(ctx context.Context, scope Scope, id, destination string) (deliveryClaim, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return deliveryClaim{}, err
 	}
 	defer tx.Rollback(ctx)
 
@@ -269,47 +330,104 @@ func (s *PostgresStore) Deliver(ctx context.Context, scope Scope, id string, con
 	var attemptCount, maxAttempts int
 	var respStatus pgtype.Int4
 	var respBody pgtype.Text
+	var leaseActive bool
 
-	err = tx.QueryRow(ctx, `SELECT id, state, payload, attempt_count, max_attempts, response_status, response_body
+	err = tx.QueryRow(ctx, `SELECT id, state, payload, attempt_count, max_attempts, response_status, response_body,
+			(state = 'in_progress' AND locked_until > clock_timestamp()) AS lease_active
 		FROM integration_delivery_jobs
-		WHERE message_id=$1 AND tenant_id=$2 AND source_id=$3 AND destination=$4 FOR UPDATE`,
-		id, scope.TenantID, scope.SourceID, connector.Destination()).Scan(
-		&jobID, &state, &payload, &attemptCount, &maxAttempts, &respStatus, &respBody,
+		WHERE message_id=$1 AND tenant_id=$2 AND source_id=$3 AND destination=$4
+		FOR UPDATE`,
+		id, scope.TenantID, scope.SourceID, destination).Scan(
+		&jobID, &state, &payload, &attemptCount, &maxAttempts, &respStatus, &respBody, &leaseActive,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return DeliveryResult{}, internal.ErrNotFound
+		return deliveryClaim{}, internal.ErrNotFound
 	}
 	if err != nil {
-		return DeliveryResult{}, err
+		return deliveryClaim{}, err
 	}
 
 	// Idempotent replay: if already successfully delivered, return the recorded response.
 	if state == "delivered" {
-		return DeliveryResult{
-			StatusCode:   int(respStatus.Int32),
-			ResponseBody: respBody.String,
+		return deliveryClaim{
+			alreadyDelivered: true,
+			cached: DeliveryResult{
+				StatusCode:   int(respStatus.Int32),
+				ResponseBody: respBody.String,
+			},
 		}, nil
 	}
 
-	if state == "failed" && attemptCount >= maxAttempts {
-		return DeliveryResult{}, fmt.Errorf("%w: delivery exceeded maximum attempts", internal.ErrConflict)
+	if leaseActive {
+		return deliveryClaim{}, fmt.Errorf("%w: delivery already in progress", internal.ErrConflict)
 	}
 
-	// Outbound delivery over the connector interface
+	if state == "failed" || attemptCount >= maxAttempts {
+		if state == "in_progress" {
+			if _, err := tx.Exec(ctx, `UPDATE integration_delivery_jobs
+				SET state='failed', locked_until=NULL, lease_token=NULL,
+					last_error='delivery lease expired after maximum attempts'
+				WHERE id=$1`, jobID); err != nil {
+				return deliveryClaim{}, err
+			}
+			if _, err := tx.Exec(ctx, `INSERT INTO integration_events (message_id, event_type) VALUES ($1, 'delivery_failed')`, id); err != nil {
+				return deliveryClaim{}, err
+			}
+			if err := tx.Commit(ctx); err != nil {
+				return deliveryClaim{}, err
+			}
+		}
+		return deliveryClaim{}, fmt.Errorf("%w: delivery exceeded maximum attempts", internal.ErrConflict)
+	}
+
 	attemptCount++
-	res, deliverErr := connector.Deliver(ctx, payload)
-	now := time.Now().UTC()
+	leaseToken := rand.Text()
+	leaseMs := s.deliveryLease().Milliseconds()
+	if leaseMs < 1 {
+		leaseMs = 1
+	}
+
+	if _, err := tx.Exec(ctx, `UPDATE integration_delivery_jobs
+		SET state='in_progress', attempt_count=$2, last_attempt_at=clock_timestamp(),
+			locked_until=clock_timestamp() + ($3 * interval '1 millisecond'), lease_token=$4
+		WHERE id=$1`, jobID, attemptCount, leaseMs, leaseToken); err != nil {
+		return deliveryClaim{}, err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return deliveryClaim{}, err
+	}
+
+	return deliveryClaim{
+		jobID:        jobID,
+		leaseToken:   leaseToken,
+		payload:      payload,
+		attemptCount: attemptCount,
+		maxAttempts:  maxAttempts,
+	}, nil
+}
+
+func (s *PostgresStore) completeDeliveryJob(ctx context.Context, messageID string, claim deliveryClaim, res DeliveryResult, deliverErr error) (DeliveryResult, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return DeliveryResult{}, err
+	}
+	defer tx.Rollback(ctx)
 
 	if deliverErr == nil {
-		_, err = tx.Exec(ctx, `UPDATE integration_delivery_jobs
-			SET state='delivered', delivered_at=$2, last_attempt_at=$2,
-				attempt_count=$3, response_status=$4, response_body=$5, last_error=NULL
-			WHERE id=$1`, jobID, now, attemptCount, res.StatusCode, res.ResponseBody)
+		tag, err := tx.Exec(ctx, `UPDATE integration_delivery_jobs
+			SET state='delivered', delivered_at=clock_timestamp(), last_attempt_at=clock_timestamp(),
+				locked_until=NULL, lease_token=NULL, response_status=$2, response_body=$3, last_error=NULL
+			WHERE id=$1 AND state='in_progress' AND lease_token=$4`,
+			claim.jobID, res.StatusCode, res.ResponseBody, claim.leaseToken)
 		if err != nil {
 			return DeliveryResult{}, err
 		}
+		if tag.RowsAffected() != 1 {
+			return DeliveryResult{}, fmt.Errorf("%w: delivery lease lost before completion", internal.ErrConflict)
+		}
 
-		if _, err := tx.Exec(ctx, `INSERT INTO integration_events (message_id, event_type) VALUES ($1, 'delivered')`, id); err != nil {
+		if _, err := tx.Exec(ctx, `INSERT INTO integration_events (message_id, event_type) VALUES ($1, 'delivered')`, messageID); err != nil {
 			return DeliveryResult{}, err
 		}
 
@@ -319,24 +437,29 @@ func (s *PostgresStore) Deliver(ctx context.Context, scope Scope, id string, con
 		return res, nil
 	}
 
-	// Delivery failed: update attempts and error details
+	// Delivery failed: release lease and record attempt details with retry backoff.
 	newState := "pending"
-	if attemptCount >= maxAttempts {
+	if claim.attemptCount >= claim.maxAttempts {
 		newState = "failed"
 	}
 
-	_, err = tx.Exec(ctx, `UPDATE integration_delivery_jobs
-		SET state=$2, last_attempt_at=$3, attempt_count=$4, response_status=$5, response_body=$6, last_error=$7
-		WHERE id=$1`, jobID, newState, now, attemptCount, res.StatusCode, res.ResponseBody, deliverErr.Error())
+	tag, err := tx.Exec(ctx, `UPDATE integration_delivery_jobs
+		SET state=$2, last_attempt_at=clock_timestamp(),
+			next_attempt_at=clock_timestamp() + ($3 * interval '5 seconds'),
+			locked_until=NULL, lease_token=NULL, response_status=$4, response_body=$5, last_error=$6
+		WHERE id=$1 AND state='in_progress' AND lease_token=$7`,
+		claim.jobID, newState, claim.attemptCount, res.StatusCode, res.ResponseBody, deliverErr.Error(), claim.leaseToken)
 	if err != nil {
 		return DeliveryResult{}, err
 	}
+	if tag.RowsAffected() != 1 {
+		return res, deliverErr
+	}
 
-	if _, err := tx.Exec(ctx, `INSERT INTO integration_events (message_id, event_type) VALUES ($1, 'delivery_failed')`, id); err != nil {
+	if _, err := tx.Exec(ctx, `INSERT INTO integration_events (message_id, event_type) VALUES ($1, 'delivery_failed')`, messageID); err != nil {
 		return DeliveryResult{}, err
 	}
 
-	// Commit attempt metadata so failures and retries are recorded durably
 	if err := tx.Commit(ctx); err != nil {
 		return DeliveryResult{}, err
 	}

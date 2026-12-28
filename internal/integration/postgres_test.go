@@ -262,3 +262,96 @@ func TestPostgresTransformLifecycleAndStaleContext(t *testing.T) {
 		t.Fatalf("expected demotion to needs_reconciliation, got %+v (%v)", demoted, err)
 	}
 }
+
+func TestPostgresDeliverLeaseLifecycle(t *testing.T) {
+	pool := database(t)
+	installMappings(t, pool, "p1")
+	store := NewPostgresStore(pool)
+	store.leaseDuration = 100 * time.Millisecond
+	service := NewService(store)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	scope := Scope{"synthetic-demo", "synthetic-lis"}
+	raw := sample(t)
+
+	// 1. Happy path: verify row is leased during HTTP delivery and concurrent Deliver gets ErrConflict.
+	ready, _, err := service.Submit(ctx, scope, raw)
+	if err != nil || ready.State != "ready_for_transformation" {
+		t.Fatalf("submit failed: %+v %v", ready, err)
+	}
+	if _, err := service.Transform(ctx, scope, ready.ID); err != nil {
+		t.Fatalf("transform failed: %v", err)
+	}
+
+	calls := 0
+	var connector Connector
+	connector = stubConnector{
+		destination: "simulated-emr-a",
+		deliver: func(callCtx context.Context, bundle []byte) (DeliveryResult, error) {
+			calls++
+			var state string
+			var lockedUntil *time.Time
+			var leaseToken *string
+			if err := pool.QueryRow(callCtx, `SELECT state, locked_until, lease_token FROM integration_delivery_jobs WHERE message_id=$1`, ready.ID).
+				Scan(&state, &lockedUntil, &leaseToken); err != nil {
+				return DeliveryResult{}, err
+			}
+			if state != "in_progress" || lockedUntil == nil || leaseToken == nil || *leaseToken == "" {
+				t.Errorf("expected active lease during delivery, got state=%q locked_until=%v lease_token=%v", state, lockedUntil, leaseToken)
+			}
+			// Concurrent delivery while lease is active must fail immediately with ErrConflict.
+			if _, err := store.Deliver(callCtx, scope, ready.ID, connector); !errors.Is(err, internal.ErrConflict) {
+				t.Errorf("expected ErrConflict for concurrent delivery under active lease, got %v", err)
+			}
+			return DeliveryResult{StatusCode: 200, ResponseBody: `{"ok":true}`}, nil
+		},
+	}
+
+	res, err := store.Deliver(ctx, scope, ready.ID, connector)
+	if err != nil || res.StatusCode != 200 {
+		t.Fatalf("deliver failed: %+v %v", res, err)
+	}
+	var finalState string
+	var lockedUntil *time.Time
+	var leaseToken *string
+	if err := pool.QueryRow(ctx, `SELECT state, locked_until, lease_token FROM integration_delivery_jobs WHERE message_id=$1`, ready.ID).
+		Scan(&finalState, &lockedUntil, &leaseToken); err != nil {
+		t.Fatal(err)
+	}
+	if finalState != "delivered" || lockedUntil != nil || leaseToken != nil {
+		t.Fatalf("expected delivered with cleared lease, got state=%q locked_until=%v lease_token=%v", finalState, lockedUntil, leaseToken)
+	}
+
+	// Idempotent replay must not invoke the connector again.
+	replay, err := store.Deliver(ctx, scope, ready.ID, connector)
+	if err != nil || replay.StatusCode != 200 || calls != 1 {
+		t.Fatalf("expected cached replay without second call, calls=%d res=%+v err=%v", calls, replay, err)
+	}
+
+	// 2. Expired lease reclamation and max-attempt transition to 'failed'.
+	raw2 := bytes.ReplaceAll(bytes.ReplaceAll(raw, []byte("demo-message-1"), []byte("demo-message-2")), []byte("demo-result-1"), []byte("demo-result-2"))
+	ready2, _, err := service.Submit(ctx, scope, raw2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.Transform(ctx, scope, ready2.ID); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a crashed worker that held an expired lease at max_attempts.
+	if _, err := pool.Exec(ctx, `UPDATE integration_delivery_jobs
+		SET state='in_progress', attempt_count=max_attempts,
+			locked_until=clock_timestamp() - interval '1 second', lease_token='crashed-worker'
+		WHERE message_id=$1`, ready2.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Deliver(ctx, scope, ready2.ID, connector); !errors.Is(err, internal.ErrConflict) {
+		t.Fatalf("expected ErrConflict for expired lease at max attempts, got %v", err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT state, locked_until, lease_token FROM integration_delivery_jobs WHERE message_id=$1`, ready2.ID).
+		Scan(&finalState, &lockedUntil, &leaseToken); err != nil {
+		t.Fatal(err)
+	}
+	if finalState != "failed" || lockedUntil != nil || leaseToken != nil {
+		t.Fatalf("expected failed with cleared lease, got state=%q locked_until=%v lease_token=%v", finalState, lockedUntil, leaseToken)
+	}
+}
